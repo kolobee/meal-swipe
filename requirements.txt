@@ -1,0 +1,10 @@
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+sqlalchemy[asyncio]>=2.0.36,<2.1
+asyncpg>=0.30,<1
+alembic>=1.14,<2
+pydantic-settings>=2.7,<3
+httpx>=0.28,<1
+jsonschema>=4.23,<5
+ctranslate2>=4.6,<5
+sentencepiece>=0.2,<1

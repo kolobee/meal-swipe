@@ -1,0 +1,66 @@
+@host = http://localhost:8080
+@admin = replace-with-local-admin-token
+@product_id = replace-with-product-uuid
+
+GET {{host}}/health
+
+###
+GET {{host}}/api/v1/providers/status
+
+###
+GET {{host}}/api/v1/products/search?q=%D0%B3%D1%80%D0%B5%D1%87%D0%BA%D0%B0&retailer=vkusvill&limit=10
+
+###
+GET {{host}}/api/v1/products/barcode/3017620422003?retailer=openfoodfacts
+
+###
+GET {{host}}/api/v1/stores/lenta/nearest?latitude=55.75&longitude=37.62
+
+###
+GET {{host}}/api/v1/products/search?q=rice&retailer=lenta&store_id=525&channel=delivery
+
+###
+GET {{host}}/api/v1/products/{{product_id}}/offers
+
+###
+GET {{host}}/api/v1/products/{{product_id}}/price-history
+
+###
+POST {{host}}/api/v1/plans/recommendations
+Content-Type: application/json
+
+{"budget":350,"period":"day","mode":"demo","accepted":[],"skipped":[]}
+
+###
+POST {{host}}/api/v1/plans/recommendations
+Content-Type: application/json
+
+{"budget":1000,"period":"day","mode":"catalog","store_ids":{"lenta":"525"},"channel":"pickup"}
+
+###
+GET {{host}}/api/v1/recipes/library?category=Breakfast&limit=12
+
+###
+GET {{host}}/api/v1/recipes/52854
+
+###
+POST {{host}}/api/v1/recipes/52854/compare
+Content-Type: application/json
+
+{"store_ids":{"lenta":"525"},"channel":"pickup"}
+
+###
+POST {{host}}/api/v1/recipes/quote
+Content-Type: application/json
+
+{"retailer":"lenta","store_id":"525","channel":"delivery","ingredients":[{"name":"Рис","sku":"345114","amount":75,"unit":"g"}]}
+
+###
+GET {{host}}/api/v1/recipes/search?q=Pancakes
+
+###
+POST {{host}}/api/v1/sync
+Content-Type: application/json
+X-Admin-Token: {{admin}}
+
+{"provider":"openfoodfacts","kind":"nutrition","query":"3017620422003"}

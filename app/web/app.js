@@ -1,0 +1,466 @@
+"use strict";
+
+const byId = id => document.getElementById(id);
+const form = byId("settings-form");
+const deck = document.querySelector(".deck");
+const storageKey = "meal-swipe-plan-v1";
+const money = new Intl.NumberFormat("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
+const grams = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
+const plurals = new Intl.PluralRules("ru-RU");
+const priceDate = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short" });
+const labels = { kcal: "ккал", protein: "Белки, г", fat: "Жиры, г", carbs: "Углеводы, г" };
+const unitLabels = { g: "г", ml: "мл", pc: "шт." };
+const defaults = {
+  budget: 1000, period: "day", mode: "catalog", storeIds: null,
+  recipeId: null, recipeSource: "themealdb", cursor: null, seen: [], selections: {}
+};
+
+function recover() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey));
+    if (saved && Number.isFinite(saved.budget) && saved.budget > 0 && saved.budget <= 1000000
+        && ["day", "week"].includes(saved.period) && ["demo", "catalog", "vkusvill"].includes(saved.mode)
+        && typeof saved.selections === "object" && saved.selections) {
+      const { storeId, ...plan } = saved;
+      const storeIds = plan.storeIds ?? (typeof storeId === "string" ? (storeId ? { lenta: storeId } : {}) : null);
+      return { ...defaults, ...plan, storeIds, mode: saved.mode === "vkusvill" ? "catalog" : saved.mode };
+    }
+  } catch (_) {
+    return defaults;
+  }
+  return defaults;
+}
+
+let state = recover();
+let result = null;
+let pending = false;
+let gesture = null;
+let upcomingPhotos = [];
+let retailers = new Map();
+
+const storeName = id => retailers.get(id)?.name || result?.stores?.[id]?.name || id;
+const translationLabels = {
+  machine: "машинный перевод", partial: "частичный перевод", reviewed: "проверенный перевод",
+};
+
+function readStoreIds() {
+  const storeIds = { ...state.storeIds };
+  for (const input of byId("store-scope").querySelectorAll("input")) {
+    const id = input.dataset.retailer;
+    const value = input.value.trim();
+    if (value) storeIds[id] = value;
+    else delete storeIds[id];
+  }
+  return retailers.size || state.storeIds ? storeIds : null;
+}
+
+function priceScope(storeIds) {
+  return storeIds === null ? {} : { store_ids: storeIds };
+}
+
+function selectionKey(next) {
+  const base = next.period + ":" + next.mode;
+  return next.mode === "catalog" && next.recipeSource !== "themealdb" ? base + ":" + next.recipeSource : base;
+}
+
+function currentSelection(next = state) {
+  const saved = next.selections[selectionKey(next)];
+  return {
+    accepted: Array.isArray(saved?.accepted) ? saved.accepted.slice(0, 20) : [],
+    skipped: Array.isArray(saved?.skipped) ? saved.skipped.slice(-100) : []
+  };
+}
+
+function saveState() {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(state));
+  } catch (_) {
+    // Keep the active session usable when browser storage is disabled.
+  }
+}
+
+function price(value) {
+  return value == null ? "—" : money.format(Number(value));
+}
+
+function ageLabel(item) {
+  if (!item.stale) return "";
+  const checked = item.fetched_at && new Date(item.fetched_at);
+  return " · старая цена" + (checked && !Number.isNaN(+checked) ? " (" + priceDate.format(checked) + ")" : "");
+}
+
+function ingredientRow(item) {
+  const amount = item.amount === null
+    ? item.quantity || item.original_quantity
+    : (item.estimated ? "≈ " : "") + grams.format(item.amount) + " " + unitLabels[item.unit];
+  const caption = [item.name, amount].filter(Boolean).join(" · ");
+  if (item.included === false) return element("li", caption + " · вне расчёта");
+  const frying = item.usage === "frying_oil";
+  const row = element("li", caption + " · " + (frying ? "для фритюра" : price(item.cost)) + ageLabel(item));
+  if (item.offers?.length) {
+    const options = element("ul");
+    for (const offer of item.offers) {
+      const name = storeName(offer.source);
+      const totals = (frying ? "" : price(offer.cost) + " расход, ") + price(offer.purchase_cost) + " закупка";
+      options.append(element("li", name + " · " + offer.product_name + " · " + totals + ageLabel(offer)));
+    }
+    row.append(options);
+  }
+  if (item.nutrition) {
+    const sources = { usda_fdc: "справочник USDA", openfoodfacts: "Open Food Facts по штрихкоду" };
+    const details = Object.entries(item.nutrition_measures || {}).map(([source, measure]) => {
+      const label = sources[source] || "данные товара — " + storeName(source);
+      return label + " · " + grams.format(measure.amount) + " " + unitLabels[measure.unit];
+    });
+    if (details.length) row.append(element("small", "КБЖУ — " + details.join(", ") + (item.nutrition_estimated ? " · оценка" : "")));
+  }
+  return row;
+}
+
+function element(tag, content) {
+  const node = document.createElement(tag);
+  if (content !== undefined) node.textContent = content;
+  return node;
+}
+
+function nutritionCaption(meal) {
+  const scope = meal.nutrition_scope === "serving" ? "КБЖУ на порцию" : "КБЖУ на весь рецепт";
+  const servings = meal.nutrition_scope === "recipe"
+    ? (meal.servings ? " · порций " + meal.servings : " · число порций не указано") : "";
+  const coverage = meal.nutrition_coverage;
+  const complete = coverage ? Math.min(...Object.values(coverage.fields)) : 0;
+  if (meal.nutrition_notes?.includes("frying_oil_absorption_unknown")) {
+    return scope + servings + ". Частичный расчёт без масла из фритюра. Сколько его впиталось, неизвестно."
+      + (coverage && complete < coverage.ingredients - 1
+        ? " Полные данные для " + complete + " из " + coverage.ingredients + " ингредиентов." : "");
+  }
+  if (coverage && complete < coverage.ingredients) {
+    return scope + servings + ". Полные данные для " + complete + " из " + coverage.ingredients + " ингредиентов.";
+  }
+  return scope + servings + (meal.nutrition_estimated ? " · оценка." : ".");
+}
+
+function setBusy(active) {
+  pending = active;
+  deck.setAttribute("aria-busy", String(active));
+  for (const button of document.querySelectorAll("main button, #settings-form input, #settings-form select")) {
+    button.disabled = active;
+  }
+}
+
+function showPhoto(meal, upcoming) {
+  const source = meal.source || "demo";
+  photo.dataset.dish = meal.photo;
+  photo.dataset.source = source;
+  const url = meal.image_url || "";
+  if (photo.dataset.url !== url) {
+    photo.dataset.url = url;
+    const image = new Image();
+    image.id = "meal-image";
+    image.alt = "";
+    image.draggable = false;
+    image.hidden = true;
+    const status = byId("photo-status");
+    status.hidden = !url;
+    status.textContent = "Фото загружается…";
+    let backup = meal.original_image_url;
+    image.onload = () => {
+      if (!image.isConnected) return;
+      status.hidden = true;
+      image.hidden = false;
+    };
+    image.onerror = () => {
+      if (!image.isConnected) return;
+      if (backup && backup !== image.src) {
+        image.src = backup;
+        backup = null;
+        return;
+      }
+      delete photo.dataset.url;
+      status.textContent = "Фото недоступно";
+    };
+    byId("meal-image").replaceWith(image);
+    if (url) image.src = url;
+  }
+  if (!url && source !== "demo") {
+    byId("photo-status").hidden = false;
+    byId("photo-status").textContent = "Фото недоступно";
+  } else if (source === "demo") {
+    byId("photo-status").hidden = true;
+  }
+  const queue = upcoming.slice(0, 2).map(next => next.image_url).filter(Boolean);
+  upcomingPhotos = queue.map(nextUrl => {
+    const cached = upcomingPhotos.find(item => item.url === nextUrl);
+    if (cached) return cached;
+    const image = new Image();
+    image.fetchPriority = "low";
+    image.src = nextUrl;
+    return { url: nextUrl, image };
+  });
+}
+
+function render(result, state) {
+  const meal = result.recommendations[0];
+  const basket = result.accepted;
+  const count = result.recommendations.length;
+  const countLabel = { one: "блюдо", few: "блюда", many: "блюд", other: "блюд" };
+  byId("count").textContent = count ? count + " " + countLabel[plurals.select(count)]
+    + (state.mode === "catalog" ? " на странице" : "") : "";
+  byId("next-recipes").hidden = !result.next_cursor;
+  byId("remaining").textContent = price(result.remaining);
+  byId("spent").textContent = result.spent === null ? "Цена выбранных блюд пока неизвестна"
+    : (state.mode === "catalog" ? "Закупка " : "") + price(result.spent) + " из " + price(result.budget);
+  byId("plan-used").hidden = state.mode !== "catalog";
+  byId("plan-used").textContent = result.used_cost == null ? "Полный расход по рецептам неизвестен"
+    : "Расход по рецептам " + price(result.used_cost);
+  byId("progress").max = Number(result.budget);
+  byId("progress").value = Math.min(Number(result.spent || 0), Number(result.budget));
+  byId("plan-empty").hidden = basket.length > 0;
+  byId("source-note").textContent = state.mode === "demo"
+    ? "В демонстрации используются примерные цены и КБЖУ."
+    : [result.source_name, ...Object.entries(result.stores)
+        .filter(([id, store]) => retailers.get(id)?.pricing_enabled || store.status !== "unavailable")
+        .map(([id]) => storeName(id))].join(" · ");
+  byId("plan-note").textContent = state.mode === "demo"
+    ? "Считаем стоимость использованных ингредиентов на одну порцию."
+    : "Бюджет списывает закупку упаковками. Остатки одного и того же товара используются в следующих рецептах.";
+  byId("saved").replaceChildren(...basket.map(dish => {
+    const row = element("li");
+    const label = element("div", dish.name);
+    label.append(element("span", state.mode === "catalog"
+      ? price(dish.incremental_purchase_cost) + " закупка · " + (dish.used_cost == null ? "расход неизвестен" : price(dish.used_cost) + " расход")
+        + (dish.stale ? " · есть старые цены" : "")
+      : price(dish.price)));
+    const remove = element("button", "×");
+    remove.type = "button";
+    remove.className = "remove";
+    remove.setAttribute("aria-label", "Убрать из плана: " + dish.name);
+    remove.addEventListener("click", () => decide("remove", dish.id));
+    row.append(label, remove);
+    return row;
+  }));
+  byId("card").hidden = !meal;
+  byId("actions").hidden = !meal;
+  byId("empty").hidden = Boolean(meal);
+  byId("restore").hidden = !currentSelection(state).skipped.length;
+  const warnings = [];
+  if (result.missing_prices.length) warnings.push("Цена не рассчитана для блюд: " + result.missing_prices.join(", ") + ".");
+  if (result.errors.some(error => error.source === result.source)) warnings.push("Некоторые рецепты не загрузились из библиотеки.");
+  for (const [id, store] of Object.entries(result.stores)) {
+    if (store.status === "degraded" || (store.status === "unavailable" && retailers.get(id)?.pricing_enabled)) {
+      warnings.push(storeName(id) + " · " + (store.status === "degraded" ? "часть цен недоступна." : store.detail));
+    }
+  }
+  byId("network-note").textContent = warnings.join(" ");
+  if (!meal) {
+    byId("empty-title").textContent = result.next_cursor ? "На этой странице подходящих блюд нет" : "Подборка закончилась";
+    byId("empty-text").textContent = result.next_cursor
+      ? "Нажмите «Ещё блюда», чтобы проверить следующие рецепты."
+      : "Можно изменить бюджет, вернуть пропущенные блюда или открыть каталог рецептов.";
+    return;
+  }
+  showPhoto(meal, result.recommendations.slice(1));
+  const live = meal.price_scope === "recipe";
+  const mainPrice = live ? meal.incremental_purchase_cost : meal.price;
+  byId("photo").setAttribute("aria-label", meal.name + ", " + price(mainPrice) + (live ? " закупка" : " за порцию"));
+  byId("cost").textContent = price(mainPrice) + (live ? " · закупка" : " / порция");
+  byId("meal-used").hidden = !live;
+  byId("meal-used").textContent = live
+    ? (meal.used_cost == null ? "Полный расход неизвестен" : "Расход " + price(meal.used_cost))
+      + (meal.stale ? " · в расчёте есть старые цены" : "") : "";
+  byId("dish-name").textContent = meal.name;
+  byId("meta").textContent = live
+    ? [result.source_name, translationLabels[meal.translation_status]].filter(Boolean).join(" · ")
+    : meal.category + " · " + meal.minutes + " мин";
+  byId("nutrition-note").hidden = false;
+  byId("nutrition-note").textContent = nutritionCaption(meal);
+  byId("nutrition").replaceChildren(...Object.keys(labels).map(key => {
+    const item = element("div");
+    const amount = meal.nutrition?.[key] ?? meal.partial_nutrition?.[key];
+    const indicator = meal.nutrition?.[key] == null || meal.nutrition_estimated ? "≈ " : "";
+    item.append(element("dt", labels[key]), element("dd", amount == null ? "—" : indicator + grams.format(amount)));
+    return item;
+  }));
+  byId("ingredients").replaceChildren(...meal.ingredients.map(ingredientRow));
+  const totals = Object.entries(meal.store_totals || {});
+  byId("store-totals").hidden = totals.length === 0;
+  byId("store-totals").replaceChildren(...totals.map(([retailer, total]) => element(
+    "li", storeName(retailer) + " · " + (meal.store_purchase_totals[retailer] === null ? "не все ингредиенты найдены"
+      : "закупка " + price(meal.store_purchase_totals[retailer]) + (total == null ? "" : " · расход " + price(total)))
+  )));
+  byId("instructions").replaceChildren(...(meal.instruction_steps || []).map(step => element("li", step)));
+  byId("instructions-note").hidden = Boolean(meal.instruction_steps?.length);
+  const original = meal.original_instruction_steps || [];
+  byId("original-steps").hidden = !original.length || meal.translation_status === "original";
+  byId("original-steps").open = false;
+  byId("original-instructions").replaceChildren(...original.map(step => element("li", step)));
+  byId("recipe-source").hidden = !live || !meal.url;
+  if (live && meal.url) byId("recipe-source").href = meal.url;
+  byId("details").open = false;
+}
+
+async function load(next, announcement = "", preview = null) {
+  if (pending) return;
+  if (preview) render(preview, next);
+  setBusy(true);
+  byId("network-note").textContent = "Считаем стоимость блюд…";
+  try {
+    const response = await fetch("/api/v1/plans/recommendations", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        budget: next.budget, period: next.period, mode: next.mode,
+        ...priceScope(next.storeIds),
+        recipe_ids: next.mode === "catalog" && next.recipeId ? [next.recipeId] : null,
+        recipe_source: next.recipeSource, cursor: next.cursor,
+        seen: next.seen,
+        ...currentSelection(next)
+      })
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const updated = await response.json();
+    state = next;
+    result = updated;
+    saveState();
+    render(result, state);
+    byId("announcement").textContent = announcement;
+  } catch (_) {
+    if (preview) render(result, state);
+    byId("network-note").textContent = "Не удалось загрузить подборку. Попробуйте ещё раз.";
+  } finally {
+    setBusy(false);
+  }
+}
+
+function decide(action, id = result?.recommendations[0]?.id) {
+  if (pending || !result || (!id && action !== "restore")) return;
+  const selection = currentSelection();
+  if (action === "accept") selection.accepted.push(id);
+  if (action === "skip") selection.skipped = [...selection.skipped, id].slice(-100);
+  if (action === "remove") selection.accepted = selection.accepted.filter(key => key !== id);
+  if (action === "restore") selection.skipped = [];
+  const preview = action === "skip"
+    ? { ...result, recommendations: result.recommendations.filter(meal => meal.id !== id) }
+    : null;
+  const messages = {
+    accept: "Блюдо добавлено в план.", skip: "Блюдо пропущено.",
+    remove: "Блюдо убрано из плана.", restore: "Пропущенные блюда возвращены."
+  };
+  return load({
+    ...state,
+    seen: action === "restore" ? [] : state.seen,
+    cursor: action === "restore" ? null : (
+      ["accept", "skip"].includes(action) && result.recommendations.length === 1 && result.next_cursor
+        ? result.next_cursor : state.cursor
+    ),
+    selections: { ...state.selections, [selectionKey(state)]: selection }
+  }, messages[action], preview);
+}
+
+byId("budget").value = state.budget;
+form.elements.period.value = state.period;
+byId("mode").value = state.mode;
+function showStore() {
+  byId("store-scope").hidden = byId("mode").value !== "catalog" || !byId("store-scope").childElementCount;
+}
+showStore();
+byId("mode").addEventListener("change", showStore);
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  load({
+    ...state, budget: byId("budget").valueAsNumber, period: form.elements.period.value,
+    mode: byId("mode").value, storeIds: readStoreIds(), recipeId: null, cursor: null, seen: []
+  });
+});
+byId("accept").addEventListener("click", () => decide("accept"));
+byId("skip").addEventListener("click", () => decide("skip"));
+byId("restore").addEventListener("click", () => decide("restore"));
+byId("next-recipes").addEventListener("click", () => {
+  if (result?.next_cursor) {
+    const page = result.recommendations.map(meal => meal.id);
+    const seen = [...new Set([...state.seen, ...page])].slice(-100);
+    load({ ...state, cursor: result.next_cursor, recipeId: null, seen });
+  }
+});
+document.addEventListener("recipe-picked", event => {
+  if (pending) return;
+  const { id: recipeId, source: recipeSource } = event.detail;
+  const next = {
+    ...state, mode: "catalog", recipeId, recipeSource, cursor: null, seen: [],
+    storeIds: readStoreIds()
+  };
+  const selection = currentSelection(next);
+  selection.skipped = selection.skipped.filter(key => key !== recipeId);
+  next.selections = { ...state.selections, [selectionKey(next)]: selection };
+  byId("mode").value = "catalog";
+  showStore();
+  byId("library").close();
+  load(next);
+});
+
+const photo = byId("photo");
+const card = byId("card");
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+function resetGesture() {
+  gesture = null;
+  card.classList.remove("dragging");
+  card.style.removeProperty("transform");
+  delete photo.dataset.intent;
+}
+
+photo.addEventListener("pointerdown", event => {
+  if (!event.isPrimary || event.button !== 0 || pending) return;
+  gesture = { x: event.clientX, y: event.clientY, id: event.pointerId };
+  card.classList.add("dragging");
+  photo.setPointerCapture(event.pointerId);
+});
+photo.addEventListener("pointermove", event => {
+  if (!gesture || gesture.id !== event.pointerId) return;
+  const distance = Math.max(-100, Math.min(100, event.clientX - gesture.x));
+  if (Math.abs(distance) > 18 && !reduceMotion.matches) {
+    card.style.transform = "translateX(" + distance * .28 + "px) rotate(" + distance * .018 + "deg)";
+  }
+  photo.dataset.intent = Math.abs(distance) >= 42 ? (distance > 0 ? "accept" : "skip") : "";
+});
+photo.addEventListener("pointercancel", resetGesture);
+photo.addEventListener("lostpointercapture", resetGesture);
+photo.addEventListener("pointerup", event => {
+  if (!gesture || gesture.id !== event.pointerId) return;
+  const distance = event.clientX - gesture.x;
+  const vertical = Math.abs(event.clientY - gesture.y);
+  resetGesture();
+  if (Math.abs(distance) >= 60 && Math.abs(distance) > vertical * 1.35) decide(distance > 0 ? "accept" : "skip");
+});
+document.addEventListener("keydown", event => {
+  if (event.defaultPrevented || event.repeat || event.altKey || event.ctrlKey || event.metaKey ||
+      event.target.closest("input, select, button, a, summary") || !result?.recommendations.length) return;
+  if (event.key === "ArrowLeft") decide("skip");
+  if (event.key === "ArrowRight") decide("accept");
+});
+async function start() {
+  try {
+    const response = await fetch("/api/v1/retailers", { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const { items } = await response.json();
+    retailers = new Map(items.map(item => [item.id, item]));
+    const scoped = items.filter(item => item.pricing_enabled && item.requires_store);
+    byId("store-scope").replaceChildren(...scoped.map(item => {
+      const field = element("div");
+      const label = element("label", item.name + " · ID магазина");
+      const input = element("input");
+      input.id = "store-" + item.id;
+      input.dataset.retailer = item.id;
+      input.maxLength = 40;
+      input.value = (state.storeIds === null ? item.default_store_id : state.storeIds[item.id]) || "";
+      label.htmlFor = input.id;
+      field.append(label, input);
+      if (item.default_store_label) field.append(element("small", item.default_store_label));
+      return field;
+    }));
+    showStore();
+  } catch (_) {
+    // Existing store selections can still be sent when metadata is temporarily unavailable.
+  }
+  load({ ...state, storeIds: readStoreIds() });
+}
+
+start();

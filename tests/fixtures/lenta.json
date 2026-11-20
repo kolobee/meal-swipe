@@ -1,0 +1,11 @@
+{
+  "id": 22222,
+  "name": "Рис тестовый, 900 г",
+  "storeId": 525,
+  "isWeight": false,
+  "count": 3,
+  "weights": {},
+  "weight": {"package": "900г"},
+  "prices": {"price": 13999, "priceRegular": 15999, "isLoyaltyCardPrice": true},
+  "images": [{"pathLarge": "https://cdn.example.test/rice.webp"}]
+}

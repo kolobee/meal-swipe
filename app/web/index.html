@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f7ee">
+  <meta name="description" content="Выбирайте блюда на день или неделю по бюджету.">
+  <title>В меню · План питания</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/app.js" defer></script>
+  <script src="/assets/library.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="frame header-row">
+      <a href="/" class="brand"><span aria-hidden="true">вм</span> В меню</a>
+      <nav class="header-actions" aria-label="Навигация">
+        <button type="button" class="secondary library-open" id="open-library">Каталог рецептов</button>
+        <a class="docs" href="/docs">API</a>
+      </nav>
+    </div>
+  </header>
+  <main class="frame">
+    <section class="intro">
+      <h1>Что будем есть?</h1>
+      <p>Выберите блюда на день или неделю и уложитесь в бюджет.</p>
+    </section>
+    <div class="layout">
+      <section class="panel settings" aria-labelledby="settings-heading">
+        <h2 id="settings-heading">Ваш бюджет</h2>
+        <form id="settings-form">
+          <fieldset>
+            <legend>Период</legend>
+            <div class="segments">
+              <label><input type="radio" name="period" value="day" checked><span>День</span></label>
+              <label><input type="radio" name="period" value="week"><span>Неделя</span></label>
+            </div>
+          </fieldset>
+          <label for="budget">Сумма</label>
+          <div class="amount"><input id="budget" type="number" min="1" max="1000000" step="0.01" value="350" required><span>₽</span></div>
+          <label for="mode">Источник цен</label>
+          <select id="mode">
+            <option value="demo">Демонстрация</option>
+            <option value="catalog" selected>Каталоги магазинов</option>
+          </select>
+          <div id="store-scope" class="store-scope" hidden></div>
+          <button type="submit" class="primary">Подобрать блюда</button>
+        </form>
+        <p class="footnote" id="source-note"></p>
+      </section>
+
+      <section class="deck" aria-label="Подборка блюд" aria-busy="true">
+        <div class="deck-heading">
+          <h2>Подборка</h2>
+          <div class="deck-heading-actions"><span id="count"></span><button id="next-recipes" class="secondary" type="button" hidden>Ещё блюда</button></div>
+        </div>
+        <article id="card" hidden>
+          <div id="photo" class="photo" role="img">
+            <span id="photo-status" class="photo-status" aria-hidden="true" hidden></span>
+            <img id="meal-image" alt="" hidden draggable="false">
+            <span class="cost" id="cost"></span>
+            <span class="swipe-label save-label" aria-hidden="true">В план</span>
+            <span class="swipe-label skip-label" aria-hidden="true">Пропустить</span>
+          </div>
+          <div class="card-body">
+            <div class="card-meta" id="meta"></div>
+            <h3 id="dish-name"></h3>
+            <p class="card-meta meal-used" id="meal-used" hidden></p>
+            <p id="nutrition-note" class="card-meta nutrition-note" hidden></p>
+            <dl id="nutrition" class="nutrition"></dl>
+            <details id="details">
+              <summary>Состав и рецепт</summary>
+              <ul id="ingredients"></ul>
+              <ul id="store-totals" class="store-totals" hidden></ul>
+              <ol id="instructions"></ol>
+              <p id="instructions-note" class="card-meta" hidden>Источник не указал шаги приготовления.</p>
+              <details id="original-steps" hidden>
+                <summary>Шаги в оригинале</summary>
+                <ol id="original-instructions"></ol>
+              </details>
+              <a class="recipe-source" id="recipe-source" hidden>Оригинал рецепта</a>
+            </details>
+          </div>
+        </article>
+        <div id="empty" class="panel empty" hidden>
+          <h3 id="empty-title"></h3>
+          <p id="empty-text"></p>
+          <button id="restore" type="button" class="secondary" hidden>Вернуть пропущенные</button>
+        </div>
+        <div class="actions" id="actions" hidden>
+          <button id="skip" type="button" class="secondary"><span aria-hidden="true">×</span> Пропустить</button>
+          <button id="accept" type="button" class="primary"><span aria-hidden="true">+</span> В план</button>
+        </div>
+        <div class="deck-note" aria-live="polite" id="network-note"></div>
+      </section>
+
+      <aside class="panel plan" aria-labelledby="plan-heading">
+        <h2 id="plan-heading">Мой план</h2>
+        <div class="balance"><span>Остаток бюджета</span><strong id="remaining">—</strong></div>
+        <progress id="progress" max="350" value="0" aria-label="Использованный бюджет"></progress>
+        <p class="spent" id="spent"></p>
+        <p class="spent" id="plan-used" hidden></p>
+        <ul id="saved"></ul>
+        <p class="footnote" id="plan-empty">Добавленные блюда появятся здесь.</p>
+        <p class="footnote plan-note" id="plan-note">Считаем стоимость использованных ингредиентов на одну порцию.</p>
+      </aside>
+    </div>
+    <p class="sr-only" id="announcement" role="status"></p>
+  </main>
+  <dialog id="library" class="panel library" aria-labelledby="library-heading">
+    <div class="library-heading">
+      <h2 id="library-heading">Каталог рецептов</h2>
+      <button type="button" class="remove" id="close-library" aria-label="Закрыть каталог">×</button>
+    </div>
+    <form id="library-form" class="library-form">
+      <label>Название
+        <input id="library-q" type="search" maxlength="120" placeholder="Например, омлет">
+      </label>
+      <label>Категория
+        <select id="library-category"></select>
+      </label>
+      <label id="library-source-field" hidden>Библиотека
+        <select id="library-source"></select>
+      </label>
+      <button type="submit" class="primary">Найти</button>
+    </form>
+    <p id="library-status" role="status"></p>
+    <div id="library-results" class="library-results"></div>
+    <button id="library-more" type="button" class="secondary" hidden>Загрузить ещё</button>
+    <div id="library-recipe" hidden></div>
+  </dialog>
+</body>
+</html>

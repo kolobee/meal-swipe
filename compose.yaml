@@ -1,0 +1,35 @@
+name: meal-swipe
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: meals
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-meals-local}
+      POSTGRES_DB: meals
+    volumes:
+      - meals-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U meals -d meals"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+asyncpg://meals:${POSTGRES_PASSWORD:-meals-local}@db:5432/meals
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      DISABLED_PROVIDERS: ${DISABLED_PROVIDERS:-}
+      OFF_CONTACT: ${OFF_CONTACT:-}
+      MEALDB_API_KEY: ${MEALDB_API_KEY:-1}
+      SYNC_TARGETS: ${SYNC_TARGETS:-[]}
+      PRICE_REFRESH_MINUTES: ${PRICE_REFRESH_MINUTES:-45}
+      STOCK_REFRESH_MINUTES: ${STOCK_REFRESH_MINUTES:-60}
+      CATALOG_REFRESH_MINUTES: ${CATALOG_REFRESH_MINUTES:-1440}
+      NUTRITION_REFRESH_MINUTES: ${NUTRITION_REFRESH_MINUTES:-14400}
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+volumes:
+  meals-db:
