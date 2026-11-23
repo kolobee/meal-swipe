@@ -6,13 +6,13 @@ from decimal import Decimal
 from app.core.normalize import name_key
 from app.providers.base import ProviderError
 from app.recipe_sources.base import RecommendationCursor
+from app.recipe_sources.stored import StoredRecipes
 from app.schemas.catalog import Context
 from app.services.ingredients import PANTRY, RULES, WATER, IngredientRule, parse_measure
-from app.services.purchasing import allocate, rubles
+from app.services.purchasing import allocate, pantry_stock, rubles
 from app.services.recipe_nutrition import load_nutrition_for_choices, nutrition_for_item, summarize_nutrition
 from app.services.recipes import Ingredient, priced_item, sale_terms
 
-MAX_LOOKUPS = 16
 DECK_SIZE = 8
 SOURCE_PAGES_PER_REQUEST = 2
 EGG_PARTS = {"egg yolks": "yolk", "egg yolk": "yolk", "egg whites": "white", "egg white": "white"}
@@ -68,9 +68,10 @@ async def search_stores(catalog, lines, request):
         if provider.requires_store and not store_id:
             statuses[provider.id] = {"status": "unavailable", "name": provider.name, "detail": "Укажите магазин для этой сети"}
             continue
-        context = Context(store_id=store_id, channel=request.channel if store_id else "catalog")
+        channel = provider.price_channel(request.channel) if store_id else "catalog"
+        context = Context(store_id=store_id, channel=channel)
         eligible[provider.id] = (provider, context)
-        statuses[provider.id] = {"status": "available", "store_id": store_id, "name": provider.name}
+        statuses[provider.id] = {"status": "available", "store_id": store_id, "name": provider.name, "channel": channel}
 
     async def find(provider, term, context):
         return await catalog.request(provider, "ingredient_search", provider.search_products(term, context, 8))
@@ -80,7 +81,7 @@ async def search_stores(catalog, lines, request):
         if line.amount:
             requirements.setdefault(line.rule.query, []).append(line)
     terms = list(requirements)
-    search = [(key, term) for key in eligible for term in terms[:MAX_LOOKUPS]]
+    search = [(key, term) for key in eligible for term in terms]
     results = await asyncio.gather(*(find(eligible[key][0], term, eligible[key][1]) for key, term in search))
     by_term = {}
     errors = []
@@ -96,20 +97,14 @@ async def search_stores(catalog, lines, request):
         by_term.setdefault(term, {})[retailer] = (fresh, [])
         if fresh:
             fresh_batches.setdefault(retailer, {}).update((product.external_id, product) for product in fresh)
-        if any(not any(product.offers and sale_terms(line.amount, product, product.offers[0]) for product in fresh)
+        if any(not any(product.attributes.get("in_stock") is not False and product.offers and sale_terms(line.amount, product, product.offers[0]) for product in fresh)
                for line in lines):
             lookups.append((retailer, eligible[retailer][1], rule))
-    for retailer, (_, context) in eligible.items():
-        for term in terms[MAX_LOOKUPS:]:
-            by_term.setdefault(term, {})[retailer] = ([], [])
-            lookups.append((retailer, context, requirements[term][0].rule))
     saved = await catalog.saved_ingredient_products(lookups)
     for (retailer, term), products in saved.items():
         fresh, _ = by_term[term][retailer]
         by_term[term][retailer] = (fresh, products)
     await catalog.import_batches([(retailer, list(products.values())) for retailer, products in fresh_batches.items()])
-    if len(terms) > MAX_LOOKUPS:
-        errors.append({"status": "degraded", "detail": "Для части ингредиентов проверены сохранённые предложения"})
     return by_term, statuses, errors
 
 
@@ -120,7 +115,8 @@ def options_for(line, offers):
     candidates_by_store = offers.get(line.rule.query, {})
     for retailer, (fresh, saved) in candidates_by_store.items():
         matched = [priced_item(line.amount, retailer, product) for product in fresh]
-        current = [row for row in matched if row["cost"] is not None]
+        current = [row for row, product in zip(matched, fresh) if row["cost"] is not None
+                   and product.attributes.get("in_stock") is not False]
         if current:
             selected_products = {product.external_id: product for product in fresh}
             choices.extend({**row, "stale": False, "_product": selected_products[row["sku"]]} for row in current)
@@ -129,11 +125,17 @@ def options_for(line, offers):
             product.external_id for product in fresh if product.attributes.get("in_stock") is False or
             (product.offers and product.offers[0].available is False)
         }
-        for product in saved:
-            if product.external_id not in unavailable:
-                row = priced_item(line.amount, retailer, product)
-                if row["cost"] is not None:
-                    choices.append({**row, "stale": True, "_product": product})
+        historical = {}
+        for product in [*saved, *fresh]:
+            row = priced_item(line.amount, retailer, product, allow_unavailable=True)
+            if row["cost"] is None:
+                continue
+            if product.external_id in unavailable:
+                row["available"] = False
+            previous = historical.get(product.external_id)
+            if previous is None or row["fetched_at"] >= previous["fetched_at"]:
+                historical[product.external_id] = {**row, "stale": True, "_product": product}
+        choices.extend(historical.values())
     return choices
 
 
@@ -169,10 +171,10 @@ def display_price(option, row):
             "purchase_cost": rubles(separate.purchase_cost)}
 
 
-def recipe_quote(recipe, rows, eligible, chosen, profiles):
-    alone = allocate(rows)
+def recipe_quote(recipe, rows, eligible, chosen, profiles, pantry=None):
+    alone = allocate(rows, pantry=pantry)
     ingredients = []
-    for row, selected in zip(rows, chosen.selections):
+    for row, selected, home, delta in zip(rows, chosen.selections, chosen.home_used, chosen.line_costs):
         options = []
         for retailer in eligible:
             comparison = allocate([row], retailer=retailer).selections[0]
@@ -186,11 +188,17 @@ def recipe_quote(recipe, rows, eligible, chosen, profiles):
                 part=EGG_PARTS.get(name_key(row["original_name"])),
             )
             picked.update(nutrition_for_item(item, selected["_product"], retailer, profiles.get((retailer, sku), ())))
+        if home:
+            picked["nutrition_estimated"] = True
+        picked.update(home_amount=home, needed_amount=row["amount"] - home if row["amount"] is not None else None,
+                      incremental_purchase_cost=rubles(delta))
+        if home and home == row["amount"]:
+            picked["reason"] = None
         ingredients.append({**row, **picked, "offers": options})
     store_totals = {}
     store_purchase_totals = {}
     for retailer in eligible:
-        subtotal = allocate(rows, retailer=retailer)
+        subtotal = allocate(rows, retailer=retailer, pantry=pantry)
         store_totals[retailer] = rubles(subtotal.used_cost)
         store_purchase_totals[retailer] = rubles(subtotal.purchase_cost)
     return {
@@ -200,6 +208,7 @@ def recipe_quote(recipe, rows, eligible, chosen, profiles):
         "nutrition_notes": ["frying_oil_absorption_unknown"] if any(
             row["usage"] == "frying_oil" for row in ingredients
         ) else [],
+        "partial_price": any(row.get("reason") for row in ingredients),
         "price_scope": "recipe", "store_totals": store_totals, "store_purchase_totals": store_purchase_totals,
         "purchase_cost": rubles(alone.purchase_cost), "incremental_purchase_cost": rubles(chosen.purchase_cost),
         "stale": any(option and option["stale"] for option in chosen.selections),
@@ -239,19 +248,24 @@ async def collect_recipes(catalog, source, ids, request, known=None):
 
 async def compare_recipes(catalog, source, ids, request):
     bundles, eligible, errors, stores = await collect_recipes(catalog, source, ids, request)
-    selections = {key: allocate(rows) for key, (_, rows) in bundles.items()}
+    pantry = pantry_stock(request.pantry)
+    selections = {key: allocate(rows, pantry=pantry) for key, (_, rows) in bundles.items()}
     profiles = await load_nutrition_for_choices(catalog, [
         option for choice in selections.values() for option in choice.selections if option
     ])
     return {
-        key: recipe_quote(recipe, rows, eligible, selections[key], profiles) for key, (recipe, rows) in bundles.items()
+        key: recipe_quote(recipe, rows, eligible, selections[key], profiles, pantry) for key, (recipe, rows) in bundles.items()
     }, errors, stores
 
 
 async def live_plan(catalog, source, request):
     known = {}
     next_cursor = None
-    if request.recipe_ids is None:
+    if request.recipe_ids is None and isinstance(source, StoredRecipes):
+        skipped = set(request.skipped)
+        known = {recipe["id"]: recipe for recipe in await source.category(None) if recipe["id"] not in skipped}
+        error = None
+    elif request.recipe_ids is None:
         try:
             known, next_cursor = await discover_recipes(
                 source, set(request.skipped) | set(request.accepted) | set(request.seen), request.cursor,
@@ -268,6 +282,8 @@ async def live_plan(catalog, source, request):
     bundles, eligible, errors, stores = await collect_recipes(catalog, source, ids, request, known)
     accepted = {}
     contents_used = {}
+    stock = pantry_stock(request.pantry)
+    stock_before = {}
     spent, consumed = Decimal(0), Decimal(0)
     for recipe_id in dict.fromkeys(request.accepted):
         bundle = bundles.get(recipe_id)
@@ -276,7 +292,9 @@ async def live_plan(catalog, source, request):
             accepted[recipe_id] = None
             continue
         recipe, rows = bundle
-        chosen = allocate(rows, contents_used)
+        stock_before[recipe_id] = stock
+        chosen = allocate(rows, contents_used, pantry=stock)
+        stock = chosen.pantry_left
         contents_used = chosen.contents_used
         spent = spent + chosen.purchase_cost if spent is not None and chosen.purchase_cost is not None else None
         consumed = consumed + chosen.used_cost if consumed is not None and chosen.used_cost is not None else None
@@ -287,11 +305,11 @@ async def live_plan(catalog, source, request):
     for key, (recipe, rows) in bundles.items():
         if key in request.accepted:
             continue
-        chosen = allocate(rows, contents_used)
+        chosen = allocate(rows, contents_used, pantry=stock)
         cost = rubles(chosen.purchase_cost)
         if cost is None:
             missing.append(recipe["name"])
-        elif remaining is not None and cost <= remaining:
+        else:
             recommendations[key] = chosen
     profiles = await load_nutrition_for_choices(catalog, [
         option for selection in (accepted, recommendations) for choice in selection.values() if choice
@@ -302,7 +320,9 @@ async def live_plan(catalog, source, request):
         if chosen is None:
             return {"id": key, "name": f"Рецепт {key}", "price": None, "incremental_purchase_cost": None}
         recipe, rows = bundles[key]
-        return recipe_quote(recipe, rows, eligible, chosen, profiles)
+        card = recipe_quote(recipe, rows, eligible, chosen, profiles, stock_before.get(key, stock))
+        card["over_budget"] = key not in accepted and remaining is not None and card["incremental_purchase_cost"] > remaining
+        return card
 
     return {
         "mode": request.mode, "period": request.period, "budget": request.budget,
@@ -318,7 +338,6 @@ async def live_plan(catalog, source, request):
 async def discover_recipes(source, excluded, cursor=None):
     current = cursor or RecommendationCursor()
     recipes = {}
-    terms = set()
     for _ in range(SOURCE_PAGES_PER_REQUEST):
         try:
             batch = await source.discover(current.token)
@@ -330,16 +349,9 @@ async def discover_recipes(source, excluded, cursor=None):
             recipe = batch.items[index]
             if recipe["id"] in excluded or recipe["id"] in recipes:
                 continue
-            lines = [line for line in prepare(recipe) if line.included]
-            if not lines or not all(line.amount for line in lines):
-                continue
-            required = {line.rule.query for line in lines}
-            if len(required) > MAX_LOOKUPS:
-                continue
-            if len(recipes) == DECK_SIZE or len(terms | required) > MAX_LOOKUPS:
+            if len(recipes) == DECK_SIZE:
                 return recipes, RecommendationCursor(token=current.token, offset=index)
             recipes[recipe["id"]] = recipe
-            terms.update(required)
         if batch.next_cursor is None:
             return recipes, None
         current = RecommendationCursor(token=batch.next_cursor)

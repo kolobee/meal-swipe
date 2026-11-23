@@ -1,0 +1,17 @@
+services:
+  api:
+    ports:
+      - "${LAN_IP:?Set LAN_IP to your computer's home network IPv4 address}:${APP_PORT:-8080}:8000"
+  https:
+    image: caddy:2-alpine
+    environment:
+      LAN_IP: ${LAN_IP}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - local-tls:/data
+    ports:
+      - "${LAN_IP}:8443:443"
+    depends_on:
+      - api
+volumes:
+  local-tls:

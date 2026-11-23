@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.recipe_sources.base import RecommendationCursor
-from app.schemas.catalog import Channel, NutritionValues, Status, Unit
+from app.schemas.catalog import Channel, NutritionValues, Status, StoreInput, Unit
 
 
 class RetailerInfo(BaseModel):
@@ -36,11 +36,33 @@ class PricingStatus(BaseModel):
     detail: str | None = None
     name: str | None = None
     store_id: str | None = None
+    channel: Channel | None = None
     source: str | None = None
     retailer: str | None = None
     recipe_id: str | None = None
     checked_at: datetime | None = None
     retry_after: float | None = None
+
+
+class NearbyRequest(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    limit: int = Field(default=5, ge=1, le=10)
+
+
+class NearbyStore(StoreInput):
+    distance_m: int = Field(ge=0)
+
+
+class NearbyRetailer(BaseModel):
+    retailer: str
+    name: str
+    status: PricingStatus
+    items: list[NearbyStore]
+
+
+class NearbyResponse(BaseModel):
+    retailers: list[NearbyRetailer]
 
 
 class NutritionCoverage(BaseModel):
@@ -62,6 +84,9 @@ class IngredientOffer(BaseModel):
 
 
 class RecipeIngredientInfo(IngredientOffer):
+    home_amount: Decimal = Decimal(0)
+    needed_amount: Decimal | None = None
+    incremental_purchase_cost: Decimal | None = None
     name: str
     original_name: str | None = None
     quantity: str | None = None
@@ -75,6 +100,8 @@ class RecipeIngredientInfo(IngredientOffer):
 
 
 class RecipeCard(BaseModel):
+    partial_price: bool = False
+    over_budget: bool = False
     model_config = ConfigDict(extra="allow")
 
     id: str

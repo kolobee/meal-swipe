@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from app.core.normalize import MONEY_STEP, name_key, scaled_nutrition
 from app.schemas.catalog import Context, NutritionValues, ProductInput, Unit
+from app.services.purchasing import pantry_stock, take_from_home
 from app.services.ingredients import package_quantity
 from app.services.recipe_nutrition import nutrition_for_item, summarize_nutrition
 
@@ -98,8 +99,8 @@ DEMO = {
 }
 
 
-def sale_terms(item: Ingredient, product: ProductInput, offer):
-    if offer.currency != "RUB" or offer.available is False:
+def sale_terms(item: Ingredient, product: ProductInput, offer, *, allow_unavailable=False):
+    if offer.currency != "RUB" or (offer.available is False and not allow_unavailable):
         return None
     if offer.price_type == "loyalty":
         price = offer.regular
@@ -147,9 +148,9 @@ def quote_rows(ingredients, data, mode):
     return rows
 
 
-def priced_item(item, source, product):
+def priced_item(item, source, product, *, allow_unavailable=False):
     offer = product.offers[0] if product.offers else None
-    terms = sale_terms(item, product, offer) if offer else None
+    terms = sale_terms(item, product, offer, allow_unavailable=allow_unavailable) if offer else None
     return {
         "cost": terms[0] * item.amount / terms[1] if terms else None,
         "sale_price": terms[0] if terms else None,
@@ -198,10 +199,18 @@ async def load_products(catalog, provider, ingredients, context: Context):
 
 def demo_plan(request):
     quotes = {}
-    for recipe in RECIPES:
+    stock = pantry_stock(request.pantry)
+    order = {key: index for index, key in enumerate(request.accepted)}
+    for recipe in sorted(RECIPES, key=lambda recipe: order.get(recipe.id, len(order))):
         if recipe.id in request.skipped:
             continue
-        quote = total_quote(quote_rows(recipe.ingredients, {}, "demo"))
+        rows = quote_rows(recipe.ingredients, {}, "demo")
+        available = stock if recipe.id in order else stock.copy()
+        for row in rows:
+            home = take_from_home(available, row)
+            needed = row["amount"] - home
+            row.update(home_amount=home, needed_amount=needed, cost=row["cost"] * needed / row["amount"])
+        quote = total_quote(rows)
         quotes[recipe.id] = {
             **recipe.model_dump(exclude={"ingredients"}), **quote, "instruction_steps": recipe.instructions,
             "nutrition_scope": "serving", "price_scope": "serving", "servings": 1,

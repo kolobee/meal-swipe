@@ -63,13 +63,13 @@ class Catalog:
                         imported.add(product.id)
         return imported
 
-    async def search(self, query, context: Context, providers, limit=10):
+    async def search(self, query, context: Context, providers, limit=10, *, scoped_retailer=""):
         eligible = []
         statuses = {}
         for provider in providers:
             if provider.blocked or "search" not in provider.capabilities:
                 statuses[provider.id] = {"status": "unavailable", "detail": provider.detail}
-            elif provider.requires_store and not context.store_id:
+            elif provider.requires_store and (not context.store_id or (scoped_retailer and provider.id != scoped_retailer)):
                 statuses[provider.id] = {"status": "unavailable", "detail": "Укажите ID магазина для этой сети"}
             elif provider.global_catalog_only and (context.store_id or context.city):
                 statuses[provider.id] = {"status": "auth_required", "detail": "Публичный каталог не привязан к магазину или городу"}

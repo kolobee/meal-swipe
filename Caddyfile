@@ -1,0 +1,7 @@
+{
+    default_sni {$LAN_IP}
+}
+https://{$LAN_IP} {
+    tls internal
+    reverse_proxy api:8000
+}

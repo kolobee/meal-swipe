@@ -16,6 +16,7 @@ class Provider:
     global_catalog_only = False
     default_store_id: str | None = None
     default_store_label: str | None = None
+    price_channels: tuple[str, ...] | None = None
     capabilities: frozenset[str] = frozenset()
 
     def __init__(self, blocked: str | None = None):
@@ -54,12 +55,19 @@ class Provider:
         self.require("stores")
         raise NotImplementedError
 
+    async def nearby_stores(self, latitude: float, longitude: float) -> list[tuple[StoreInput, int]]:
+        self.require("nearby")
+        raise NotImplementedError
+
+    def price_channel(self, channel):
+        return "catalog" if self.price_channels == ("catalog",) else channel
+
     def retailer_info(self):
         return {
             "pricing_enabled": not self.blocked and "search" in self.capabilities,
             "requires_store": self.requires_store,
             "default_store_id": self.default_store_id, "default_store_label": self.default_store_label,
-            "channels": ["pickup", "delivery"] if self.requires_store else ["catalog"],
+            "channels": self.price_channels or (["pickup", "delivery"] if self.requires_store else ["catalog"]),
             "unavailable_reason": self.blocked if self.blocked else None,
         }
 

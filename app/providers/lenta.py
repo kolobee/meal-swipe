@@ -57,7 +57,7 @@ class LentaProvider(Provider):
     requires_store = True
     default_store_id = "525"
     default_store_label = "525 — Москва, Овчинниковская наб. Самовывоз."
-    capabilities = frozenset({"search", "product", "offers", "stores", "hubs"})
+    capabilities = frozenset({"search", "product", "offers", "stores", "hubs", "nearby"})
 
     def __init__(self, client: httpx.AsyncClient, blocked=None):
         super().__init__(blocked)
@@ -133,3 +133,7 @@ class LentaProvider(Provider):
             ), row.get("distance"))
             for row in rows if row.get("id")
         ]
+
+    async def nearby_stores(self, latitude, longitude):
+        return [(store, int(meters)) for store, distance in await self.get_hubs(latitude, longitude)
+                if (meters := number(distance)) is not None and meters <= 50000]

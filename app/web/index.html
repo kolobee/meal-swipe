@@ -8,6 +8,7 @@
   <title>В меню · План питания</title>
   <link rel="stylesheet" href="/assets/styles.css">
   <script src="/assets/app.js" defer></script>
+  <script src="/assets/location.js" defer></script>
   <script src="/assets/library.js" defer></script>
 </head>
 <body>
@@ -16,11 +17,16 @@
       <a href="/" class="brand"><span aria-hidden="true">вм</span> В меню</a>
       <nav class="header-actions" aria-label="Навигация">
         <button type="button" class="secondary library-open" id="open-library">Каталог рецептов</button>
+
         <a class="docs" href="/docs">API</a>
       </nav>
     </div>
   </header>
   <main class="frame">
+    <nav class="views" aria-label="Разделы приложения">
+      <a href="#plan">План питания</a><a href="#pantry">Запасы</a><a href="#stores">Магазины</a>
+    </nav>
+    <section id="plan" data-view>
     <section class="intro">
       <h1>Что будем есть?</h1>
       <p>Выберите блюда на день или неделю и уложитесь в бюджет.</p>
@@ -43,7 +49,6 @@
             <option value="demo">Демонстрация</option>
             <option value="catalog" selected>Каталоги магазинов</option>
           </select>
-          <div id="store-scope" class="store-scope" hidden></div>
           <button type="submit" class="primary">Подобрать блюда</button>
         </form>
         <p class="footnote" id="source-note"></p>
@@ -70,9 +75,11 @@
             <dl id="nutrition" class="nutrition"></dl>
             <details id="details">
               <summary>Состав и рецепт</summary>
-              <ul id="ingredients"></ul>
+              <h4>Ингредиенты</h4>
+              <ul class="ingredient-list" id="ingredients"></ul>
               <ul id="store-totals" class="store-totals" hidden></ul>
-              <ol id="instructions"></ol>
+              <h4>Приготовление</h4>
+              <ol class="recipe-steps" id="instructions"></ol>
               <p id="instructions-note" class="card-meta" hidden>Источник не указал шаги приготовления.</p>
               <details id="original-steps" hidden>
                 <summary>Шаги в оригинале</summary>
@@ -85,12 +92,12 @@
         <div id="empty" class="panel empty" hidden>
           <h3 id="empty-title"></h3>
           <p id="empty-text"></p>
-          <button id="restore" type="button" class="secondary" hidden>Вернуть пропущенные</button>
         </div>
         <div class="actions" id="actions" hidden>
           <button id="skip" type="button" class="secondary"><span aria-hidden="true">×</span> Пропустить</button>
           <button id="accept" type="button" class="primary"><span aria-hidden="true">+</span> В план</button>
         </div>
+          <button id="restore" type="button" class="secondary" hidden>Вернуть пропущенные</button>
         <div class="deck-note" aria-live="polite" id="network-note"></div>
       </section>
 
@@ -101,10 +108,47 @@
         <p class="spent" id="spent"></p>
         <p class="spent" id="plan-used" hidden></p>
         <ul id="saved"></ul>
+        <button type="button" class="secondary" id="clear-cart" hidden>Очистить корзину</button>
         <p class="footnote" id="plan-empty">Добавленные блюда появятся здесь.</p>
         <p class="footnote plan-note" id="plan-note">Считаем стоимость использованных ингредиентов на одну порцию.</p>
       </aside>
     </div>
+    </section>
+    <section id="pantry" data-view hidden>
+      <div class="intro"><h1>Уже есть дома</h1><p>Запасы учитываются при расчёте закупки для вашего плана.</p></div>
+      <div class="work-grid">
+        <section class="panel pantry"><h2>Добавить продукт</h2>          <form id="pantry-form">
+            <label>Продукт<select id="pantry-product" required><option value="">Выбрать продукт</option></select></label>
+            <div class="pantry-quantity">
+              <label>Количество<input type="number" min="0.001" step="0.001" max="100000" required id="pantry-amount"></label>
+              <label>Единица<select id="pantry-unit"><option value="g">г</option><option value="ml">мл</option><option value="pc">шт.</option></select></label>
+            </div>
+            <button class="secondary" type="submit">Сохранить запас</button>
+          </form>
+          <p class="card-meta" id="pantry-status" role="status"></p>
+</section>
+        <section class="panel inventory"><h2>Мои продукты</h2><p id="pantry-empty">Здесь появятся продукты, которые вы добавите.</p><ul id="pantry-list"></ul></section>
+      </div>
+    </section>
+    <section id="stores" data-view hidden>
+      <div class="intro"><h1>Магазины рядом</h1><p>Выберите точку, чтобы рассчитать закупку по ценам ближайших филиалов.</p></div>
+      <div class="work-grid" id="store-scope">
+        <section class="panel store-scope position-panel"><h2>Местоположение</h2>            <button type="button" class="secondary" id="locate">Определить местоположение</button><small>Для названия города округлённые координаты передаются в OpenStreetMap.</small><a id="https-location" hidden>Открыть по HTTPS для GPS</a>
+            <p id="location-note" class="card-meta" role="status"></p>
+            <details id="manual-location">
+              <summary>Указать координаты из карт</summary>
+              <label for="coordinates">Широта, долгота</label>
+              <input id="coordinates" type="text" placeholder="55.752, 37.619" autocomplete="off">
+              <button type="button" class="secondary" id="search-coordinates">Найти магазины рядом</button>
+            </details>
+
+          <div id="point" hidden aria-live="polite"><strong id="point-name" aria-live="polite"></strong><small id="point-label"></small><p id="point-value"></p><small id="point-accuracy"></small><a id="point-map" target="_blank" rel="noopener noreferrer">Открыть точку на карте ↗</a><small>Город и страна по данным © OpenStreetMap</small></div>
+        </section>
+        <section class="panel branches"><h2>Выбранные филиалы</h2><div id="retailer-fields"></div>
+          <button type="button" class="primary" id="save-stores">Сохранить филиалы</button><p id="branch-status" role="status"></p>
+        </section>
+      </div>
+    </section>
     <p class="sr-only" id="announcement" role="status"></p>
   </main>
   <dialog id="library" class="panel library" aria-labelledby="library-heading">
@@ -126,7 +170,9 @@
     </form>
     <p id="library-status" role="status"></p>
     <div id="library-results" class="library-results"></div>
-    <button id="library-more" type="button" class="secondary" hidden>Загрузить ещё</button>
+    <button id="import-recipes" type="button" class="primary">Загрузить ещё рецепты</button>
+    <span id="import-note" role="status"></span>
+    <button id="library-more" type="button" class="secondary" hidden>Ещё из сохранённых</button>
     <div id="library-recipe" hidden></div>
   </dialog>
 </body>

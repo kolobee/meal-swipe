@@ -5,6 +5,7 @@ import pytest
 from app.api.recipes import PlanRequest, StoreScope
 from app.providers.base import Provider, ProviderError
 from app.recipe_sources.base import RecipeBatch
+from app.recipe_sources.stored import StoredRecipes
 from app.schemas.catalog import OfferInput, ProductInput, utcnow
 from app.services.catalog import Catalog
 from app.services.ingredients import FLOUR, MILK, RULES, parse_measure
@@ -85,14 +86,15 @@ async def test_recipe_is_loaded_then_ingredients_are_compared_across_stores(lent
     assert stores["lenta"]["status"] == ("available" if lenta_price else "degraded")
 
 
-async def test_recipe_with_unmapped_ingredient_stays_unpriced():
+async def test_unmapped_ingredient_counts_as_zero_in_partial_quote():
     events = []
     mealdb = RecipeSource(events, [("Flour", "100g"), ("Seasoning Paste", "2 cloves")])
     provider = StoreProvider("vkusvill", events, 100)
     catalog = RecordingCatalog({provider.id: provider}, None, None)
     quotes, errors, _ = await compare_recipes(catalog, mealdb, ["52854"], StoreScope())
     dish = quotes["52854"]
-    assert dish["price"] is None and not errors
+    assert dish["price"] == 10 and dish["purchase_cost"] == 100 and not errors
+    assert dish["partial_price"] and dish["ingredients"][1]["incremental_purchase_cost"] == 0
     assert dish["ingredients"][1]["included"] is True
     assert dish["ingredients"][1]["offers"] == []
 
@@ -150,7 +152,7 @@ async def test_budget_uses_purchase_and_counts_shared_pack_once():
     catalog = RecordingCatalog({store.id: store}, None, None)
     options = {"mode": "catalog", "recipe_ids": ["52854", "53076"]}
     low = await live_plan(catalog, mealdb, PlanRequest(budget=50, **options))
-    assert low["recommendations"] == []
+    assert len(low["recommendations"]) == 2 and all(r["over_budget"] for r in low["recommendations"])
     plan = await live_plan(catalog, mealdb, PlanRequest(budget=80, accepted=["52854"], **options))
     assert plan["spent"] == 80 and plan["used_cost"] == 8 and plan["remaining"] == 0
     assert plan["recommendations"][0]["incremental_purchase_cost"] == 0
@@ -163,7 +165,7 @@ async def test_saved_quote_marks_timestamp_without_importing_it_again():
     stamp = utcnow()
     cached = ProductInput(
         external_id="saved", name="Мука пшеничная, 1 кг", quantity=1000, unit="g",
-        offers=[OfferInput(store_id="525", channel="pickup", current=80, price_basis="pack", fetched_at=stamp)],
+        offers=[OfferInput(store_id="525", channel="pickup", current=80, available=False, price_basis="pack", fetched_at=stamp)],
     )
 
     class CachedCatalog(RecordingCatalog):
@@ -176,7 +178,7 @@ async def test_saved_quote_marks_timestamp_without_importing_it_again():
     quote = recipes["52854"]
     row = quote["ingredients"][0]
     assert quote["stale"] is True and quote["purchase_cost"] == 80
-    assert row["stale"] is True and row["fetched_at"] == stamp
+    assert row["available"] is False and row["stale"] is True and row["fetched_at"] == stamp
     assert catalog.batches == []
 
 
@@ -200,3 +202,63 @@ async def test_recommendations_continue_after_the_first_batch_for_another_source
     last, cursor = await discover_recipes(Collection(), set(after) | set(initial), cursor)
     assert set(last) == {"dish-12", "dish-13"}
     assert cursor is None
+
+
+async def test_home_stock_is_shared_by_accepted_meals_and_candidates_preview_independently():
+    events = []
+    source = RecipeSource(events, [("Flour", "100g")])
+    store = StoreProvider("lenta", events, 80)
+    catalog = RecordingCatalog({store.id: store}, None, None)
+    body = PlanRequest(mode="catalog", budget=80, recipe_ids=["first", "second", "third"],
+                       accepted=["first"], pantry=[{"name": "мука пшеничная", "amount": 150, "unit": "g"}])
+    plan = await live_plan(catalog, source, body)
+    assert plan["spent"] == 0
+    assert plan["accepted"][0]["ingredients"][0]["home_amount"] == 100
+    for candidate in plan["recommendations"]:
+        row = candidate["ingredients"][0]
+        assert row["home_amount"] == row["needed_amount"] == 50
+        assert row["incremental_purchase_cost"] == candidate["incremental_purchase_cost"] == 80
+        assert candidate["nutrition"] == plan["accepted"][0]["nutrition"]
+    body.accepted.append("second")
+    plan = await live_plan(catalog, source, body)
+    row = plan["recommendations"][0]["ingredients"][0]
+    assert plan["spent"] == 80 and row["home_amount"] == 0 and row["incremental_purchase_cost"] == 0
+
+
+async def test_home_stock_covers_unpriced_ingredient_only_in_matching_unit():
+    source = RecipeSource([], [("Flour", "100g")])
+    catalog = RecordingCatalog({}, None, None)
+    for unit in ("ml", "g"):
+        scope = StoreScope(pantry=[{"name": "мука пшеничная", "amount": 100, "unit": unit}])
+        quotes, _, _ = await compare_recipes(catalog, source, ["meal"], scope)
+        assert quotes["meal"]["purchase_cost"] == 0
+        assert quotes["meal"]["partial_price"] == (unit == "ml")
+
+
+async def test_partial_plan_keeps_known_cost_and_reuses_the_package():
+    events = []
+    source = RecipeSource(events, [("Flour", "100g"), ("Seasoning Paste", "1 spoon")])
+    store = StoreProvider("lenta", events, 80)
+    catalog = RecordingCatalog({store.id: store}, None, None)
+    body = PlanRequest(mode="catalog", budget=80, accepted=["first"], recipe_ids=["second"])
+    plan = await live_plan(catalog, source, body)
+    assert plan["spent"] == 80 and plan["remaining"] == 0
+    next_meal, = plan["recommendations"]
+    assert next_meal["partial_price"] and next_meal["incremental_purchase_cost"] == 0
+    assert "reason" not in next_meal["ingredients"][0]
+    assert next_meal["ingredients"][1]["reason"] == "unmapped_ingredient"
+
+async def test_saved_plan_returns_whole_deck_despite_old_pagination_state():
+    class Saved(StoredRecipes):
+        async def category(self, category):
+            assert category is None
+            return [{"id": str(n), "name": str(n), "ingredients": [], "instructions": ""} for n in range(52)]
+
+    class Upstream:
+        id, name, language = "themealdb", "TheMealDB", "en"
+
+    source = Saved(Upstream(), None)
+    plan = await live_plan(RecordingCatalog({}, None, None), source, PlanRequest(
+        mode="catalog", budget=1000, accepted=["0"], skipped=["1"], seen=["2"], cursor={"offset": 8}))
+    assert {r["id"] for r in plan["recommendations"]} == {str(n) for n in range(2, 52)}
+    assert plan["next_cursor"] is None

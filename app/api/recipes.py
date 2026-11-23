@@ -9,11 +9,14 @@ from app.api.catalog import context_for, error_code, get_catalog, select_provide
 from app.providers.base import ProviderError
 from app.providers.lenta import LentaProvider
 from app.recipe_sources.base import RecipeSource, RecommendationCursor
+from app.recipe_sources.stored import StoredRecipes
 from app.recipe_sources.registry import DEFAULT_SOURCE
 from app.schemas.catalog import Channel
 from app.schemas.planning import ComparisonResponse, PlanResponse, RecipeCard
 from app.services.recipe_comparison import compare_recipes, live_plan
 from app.services.recipes import RECIPES, Ingredient, demo_plan, load_products, quote_rows, total_quote
+from app.services.ingredients import RULES
+from app.services.purchasing import pantry_key
 from app.services.translation import recipe_steps
 
 router = APIRouter(prefix="/api/v1", tags=["Рецепты и бюджет"])
@@ -25,7 +28,24 @@ StoreId = Annotated[str, StringConstraints(min_length=1, max_length=40)]
 PhotoName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,100}\.(?:jpg|jpeg|png|webp)$")]
 
 
+class PantryItem(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    amount: Decimal = Field(gt=0, le=100000, decimal_places=3)
+    unit: Literal["g", "ml", "pc"]
+
+
+@router.get("/pantry/ingredients", summary="Продукты для домашних запасов")
+async def pantry_ingredients():
+    items = {rule.query: "pc" if rule.sold_by_piece else "ml" if rule.liquid else "g" for rule in RULES.values()}
+    for recipe in RECIPES:
+        for ingredient in recipe.ingredients:
+            name, unit = pantry_key(ingredient.name, ingredient.unit)
+            items.setdefault(name, unit)
+    return [{"name": name, "unit": items[name]} for name in sorted(items)]
+
+
 class StoreScope(BaseModel):
+    pantry: list[PantryItem] = Field(default_factory=list, max_length=120)
     store_ids: dict[SourceId, StoreId] = Field(default_factory=lambda: {LentaProvider.id: LentaProvider.default_store_id}, max_length=12)
     channel: Literal["pickup", "delivery"] = "pickup"
     retailers: list[SourceId] | None = Field(default=None, min_length=1, max_length=12)
@@ -115,6 +135,19 @@ async def recipe_sources(request: Request):
     }
 
 
+@router.get("/recipes/import-status")
+async def import_status(request: Request, source: SourceId = DEFAULT_SOURCE):
+    return {"cursor": await get_source(request, source).progress()}
+
+
+@router.post("/recipes/import")
+async def import_more(request: Request, cursor: Annotated[str, Query(max_length=100)], source: SourceId = DEFAULT_SOURCE):
+    try:
+        return await get_source(request, source).import_page(cursor)
+    except ProviderError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
 @router.get("/recipes/categories", summary="Категории библиотеки рецептов")
 async def recipe_categories(request: Request, source: SourceId = DEFAULT_SOURCE):
     adapter = get_source(request, source)
@@ -156,10 +189,12 @@ async def recipe_library(
             translated_query = await request.app.state.translator.search_term(q) if adapter.language == "en" else q
             items = await adapter.search(translated_query, offset + limit + 1)
         else:
-            if not category:
-                categories = await adapter.categories()
-                category = categories[0]["id"] if categories else None
-            items = await adapter.category(category) if category else []
+            if isinstance(adapter, StoredRecipes):
+                items = await adapter.category(category)
+            else:
+                categories = await adapter.categories() if not category else []
+                category = category or (categories[0]["id"] if categories else None)
+                items = await adapter.category(category) if category else []
     except ProviderError as exc:
         status = {"status": exc.status, "detail": str(exc)}
         raise HTTPException(error_code(status), status) from exc

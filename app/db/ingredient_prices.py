@@ -1,7 +1,7 @@
-from sqlalchemy import and_, func, select, tuple_
+from sqlalchemy import and_, func, or_, select, tuple_
 
 from app.db.catalog import row_dict
-from app.db.models import Nutrition, Offer, Product, RetailerProduct
+from app.db.models import Nutrition, Offer, PriceHistory, Product, RetailerProduct
 from app.schemas.catalog import NutritionInput, OfferInput, ProductInput
 
 
@@ -16,18 +16,35 @@ async def saved_ingredient_products(db, retailer, context, rule):
             RetailerProduct.retailer_id == retailer,
             Offer.store_id == (context.store_id or ""),
             Offer.channel == context.channel,
-            Offer.available.is_not(False),
             *(func.lower(RetailerProduct.catalog_name).contains(prefix, autoescape=True) for prefix in rule.prefixes),
         )
         .order_by(Offer.fetched_at.desc(), Offer.id)
         .limit(60)
     )
     rows = (await db.execute(statement)).all()
+    snapshots = {}
+    incomplete = [offer.id for _, _, offer, _ in rows if not offer.price_basis or
+                  (offer.price_type == "loyalty" and offer.regular is None)]
+    if incomplete:
+        price = PriceHistory.prices
+        previous = select(PriceHistory).where(
+            PriceHistory.offer_id.in_(incomplete), price["currency"].astext == "RUB",
+            price["price_basis"].astext.is_not(None),
+            or_(price["price_type"].astext != "loyalty", price["regular"].astext.is_not(None)),
+        ).distinct(PriceHistory.offer_id).order_by(PriceHistory.offer_id, PriceHistory.fetched_at.desc(), PriceHistory.id.desc())
+        snapshots = {row.offer_id: row for row in await db.scalars(previous)}
+
+    def last_price(offer):
+        values = row_dict(offer)
+        if previous := snapshots.get(offer.id):
+            values.update(previous.prices, fetched_at=previous.fetched_at, available=offer.available)
+        return OfferInput.model_validate(values)
+
     return [
         ProductInput(
             external_id=ref.external_id, name=ref.catalog_name, url=ref.url, quantity=product.quantity,
             unit=product.unit, pack_count=product.pack_count, fetched_at=ref.fetched_at,
-            offers=[OfferInput.model_validate(row_dict(offer))],
+            offers=[last_price(offer)],
             nutrition=NutritionInput.model_validate(row_dict(nutrition)) if nutrition else None,
         )
         for product, ref, offer, nutrition in rows

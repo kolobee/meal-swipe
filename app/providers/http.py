@@ -1,4 +1,5 @@
 import asyncio
+import json as jsonlib
 import random
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -35,9 +36,11 @@ class Transport:
         self.cache = OrderedDict()
 
     async def request(self, method, path, *, params=None, headers=None, json=None, ttl=0, attempts=3):
-        key = (path, tuple(sorted((params or {}).items())))
+        cacheable = ttl and method in ("GET", "POST")
+        body = jsonlib.dumps(json, sort_keys=True) if cacheable and method == "POST" else None
+        key = (method, path, tuple(sorted((params or {}).items())), body)
         async with self.lock:
-            entry = self.cache.get(key) if ttl and method == "GET" else None
+            entry = self.cache.get(key) if cacheable else None
             if entry and entry[0] > monotonic():
                 self.cache.move_to_end(key)
                 return entry[1]
@@ -55,7 +58,7 @@ class Transport:
                     status = response.status_code
                     if status < 300 or status == 404:
                         response.extensions["meal_swipe_observed_at"] = datetime.now(timezone.utc)
-                        if ttl and method == "GET":
+                        if cacheable:
                             self.cache[key] = (monotonic() + ttl, response)
                             self.cache.move_to_end(key)
                             if len(self.cache) > 160:

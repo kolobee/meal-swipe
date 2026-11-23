@@ -87,17 +87,39 @@
     }
   }
 
+  let importCursor;
+  const importButton = get("import-recipes");
+  importButton.addEventListener("click", async () => {
+    importButton.disabled = true;
+    get("import-note").textContent = "Сохраняем рецепты и фотографии…";
+    try {
+      const data = await read("/import?" + new URLSearchParams({source: get("library-source").value, cursor: importCursor}), {method: "POST"});
+      await categories();
+      get("import-note").textContent = "Добавлено рецептов: " + data.added;
+    } catch {
+      get("import-note").textContent = "Не удалось загрузить рецепты. Попробуйте ещё раз.";
+    } finally {
+      importButton.disabled = false;
+    }
+  });
+
   async function categories() {
     try {
       const current = get("library-category").value;
       const source = get("library-source").value;
+      importButton.disabled = true;
+      importCursor = (await read("/import-status?" + new URLSearchParams({source}))).cursor;
+      importButton.hidden = importCursor === null;
+      importButton.disabled = false;
       const data = await read("/categories?" + new URLSearchParams({ source }));
-      get("library-category").replaceChildren(...data.items.map(item => {
+      const all = node("option", "Все категории");
+      all.value = "";
+      get("library-category").replaceChildren(all, ...data.items.map(item => {
         const option = node("option", source === "themealdb" ? categoryLabels[item.id] || item.name : item.name);
         option.value = item.id;
         return option;
       }));
-      const preferred = data.items.find(item => item.id === current) || data.items.find(item => item.id === "Breakfast");
+      const preferred = data.items.find(item => item.id === current);
       if (preferred) get("library-category").value = preferred.id;
       await browse(true);
     } catch (_) {
@@ -117,17 +139,19 @@
     const title = node("h3", recipe.name);
     title.tabIndex = -1;
     const ingredients = node("ul");
+    ingredients.className = "ingredient-list";
     ingredients.append(...recipe.ingredients.map(item => node("li", [item.name, item.quantity].filter(Boolean).join(" · "))));
     const steps = node("ol");
+    steps.className = "recipe-steps";
     steps.append(...recipe.instruction_steps.map(part => node("li", part)));
-    const compare = button("Сравнить цены", () => loadPrices(recipe.id, recipe.source, pricing, compare), "primary");
+    const compare = button("Сравнить цены", () => loadPrices(recipe.id, recipe.source, pricing, compare, ingredients), "primary");
     const pricing = node("p");
     pricing.setAttribute("role", "status");
     detail.replaceChildren(title);
     if (recipe.image_url) {
       detail.append(photo(recipe, recipe.name));
     }
-    detail.append(ingredients, steps.childElementCount ? steps : node("p", "Источник не указал шаги приготовления."));
+    detail.append(node("h4", "Ингредиенты"), ingredients, node("h4", "Приготовление"), steps.childElementCount ? steps : node("p", "Источник не указал шаги приготовления."));
     if (recipe.original_instruction_steps?.length && recipe.translation_status !== "original") {
       const originals = node("details");
       const list = node("ol");
@@ -162,14 +186,15 @@
     }
   }
 
-  async function loadPrices(id, source, pricing, compare) {
+  async function loadPrices(id, source, pricing, compare, ingredients) {
     compare.disabled = true;
     pricing.textContent = "Проверяем цены ингредиентов…";
     try {
       const quote = await read("/" + encodeURIComponent(id) + "/compare?" + new URLSearchParams({ source }), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(priceScope(readStoreIds())),
+        body: JSON.stringify({ ...priceScope(readStoreIds()), pantry: state.pantry }),
       });
+      ingredients.replaceChildren(...quote.ingredients.map(ingredientRow));
       const nutrients = { kcal: "ккал", protein: "белки, г", fat: "жиры, г", carbs: "углеводы, г" };
       const values = Object.entries(nutrients).flatMap(([key, label]) => {
         const value = quote.nutrition?.[key] ?? quote.partial_nutrition?.[key];
@@ -184,6 +209,7 @@
       }
       pricing.textContent = "Закупка " + currency.format(quote.purchase_cost)
         + (quote.used_cost == null ? " · полный расход неизвестен" : " · расход " + currency.format(quote.used_cost))
+        + (quote.partial_price ? " · часть ингредиентов учтена по 0 ₽" : "")
         + (quote.stale ? " · в расчёте есть старые цены." : ".") + nutrition;
       pricing.append(" ", button("Показать в подборке", () => {
         document.dispatchEvent(new CustomEvent("recipe-picked", { detail: { id, source } }));

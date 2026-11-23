@@ -1,9 +1,13 @@
 import asyncio
+import logging
+import httpx
+from app.core.place import PlaceNames
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
+from hashlib import sha256
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -14,6 +18,8 @@ from app.api.recipes import router as recipe_router
 from app.core.settings import Settings
 from app.db.catalog import seed_retailers
 from app.providers.registry import make_registry
+from app.providers.base import ProviderError
+from app.recipe_sources.stored import StoredRecipes
 from app.recipe_sources.registry import make_recipe_registry
 from app.services.catalog import Catalog
 from app.services.translation import Translator
@@ -35,7 +41,17 @@ def create_app(settings: Settings | None = None):
             async with sessions.begin() as db:
                 await seed_retailers(db, providers.values())
             app.state.catalog = Catalog(providers, sessions, settings)
-            app.state.recipe_sources = await make_recipe_registry(stack, settings)
+            place_client = await stack.enter_async_context(httpx.AsyncClient(base_url="https://nominatim.openstreetmap.org",
+                headers={"User-Agent": "MealSwipe/0.1 local meal planner"}, timeout=6))
+            app.state.places = PlaceNames(place_client)
+            upstream = await make_recipe_registry(stack, settings)
+            app.state.recipe_sources = {key: StoredRecipes(source, sessions) for key, source in upstream.items()}
+            for source in app.state.recipe_sources.values():
+                if await source.progress() == "":
+                    try:
+                        await source.import_page("")
+                    except ProviderError as exc:
+                        logging.getLogger(__name__).warning("Initial recipe import failed: %s", exc)
             app.state.translator = Translator(settings.translation_model_dir)
             sync_task = asyncio.create_task(periodic_sync(app.state.catalog)) if settings.sync_targets else None
             try:
@@ -60,9 +76,14 @@ def create_app(settings: Settings | None = None):
                 raise HTTPException(503, "PostgreSQL недоступен") from exc
         return {"status": "ok", "database": "available"}
 
+    page = (web_dir / "index.html").read_text("utf-8")
+    for asset in ("styles.css", "app.js", "location.js", "library.js"):
+        version = sha256((web_dir / asset).read_bytes()).hexdigest()[:12]
+        page = page.replace(f"/assets/{asset}", f"/assets/{asset}?v={version}")
+
     @api.get("/", include_in_schema=False)
     async def web():
-        return FileResponse(web_dir / "index.html")
+        return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
 
     return api
 

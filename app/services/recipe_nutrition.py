@@ -59,7 +59,7 @@ def food_reference(title):
 
     if FLOUR.matches(title) and normalized.startswith("мука ") and not has_prefix("цельнозерн", "обойн", "обдир"):
         return "flour"
-    if EGGS.matches(title) and normalized.startswith("яйц") and not has_prefix("варен", "маринов", "копчен"):
+    if EGGS.matches(title) and normalized.startswith(("яйц", "куриное яйцо", "куриные яйца")) and not has_prefix("варен", "маринов", "копчен"):
         return "egg"
     if SUNFLOWER_OIL.matches(title) and normalized.startswith("масло ") and not has_prefix("смес", "купаж"):
         return "oil"

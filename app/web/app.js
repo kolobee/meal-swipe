@@ -11,7 +11,7 @@ const priceDate = new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeSty
 const labels = { kcal: "ккал", protein: "Белки, г", fat: "Жиры, г", carbs: "Углеводы, г" };
 const unitLabels = { g: "г", ml: "мл", pc: "шт." };
 const defaults = {
-  budget: 1000, period: "day", mode: "catalog", storeIds: null,
+  budget: 1000, period: "day", mode: "catalog", storeIds: null, storeLabels: {}, pantry: [],
   recipeId: null, recipeSource: "themealdb", cursor: null, seen: [], selections: {}
 };
 
@@ -37,6 +37,7 @@ let pending = false;
 let gesture = null;
 let upcomingPhotos = [];
 let retailers = new Map();
+let locating = false;
 
 const storeName = id => retailers.get(id)?.name || result?.stores?.[id]?.name || id;
 const translationLabels = {
@@ -45,7 +46,7 @@ const translationLabels = {
 
 function readStoreIds() {
   const storeIds = { ...state.storeIds };
-  for (const input of byId("store-scope").querySelectorAll("input")) {
+  for (const input of byId("retailer-fields").querySelectorAll("input")) {
     const id = input.dataset.retailer;
     const value = input.value.trim();
     if (value) storeIds[id] = value;
@@ -56,6 +57,20 @@ function readStoreIds() {
 
 function priceScope(storeIds) {
   return storeIds === null ? {} : { store_ids: storeIds };
+}
+
+function readStoreLabels() {
+  const labels = { ...state.storeLabels };
+  for (const field of byId("retailer-fields").children) {
+    const input = field.querySelector("input");
+    const branch = field.querySelector("select").selectedOptions[0];
+    if (branch?.value === input.value.trim() && branch.dataset.address) {
+      labels[input.dataset.retailer] = { id: branch.value, address: branch.dataset.address };
+    } else if (labels[input.dataset.retailer]?.id !== input.value.trim()) {
+      delete labels[input.dataset.retailer];
+    }
+  }
+  return labels;
 }
 
 function selectionKey(next) {
@@ -86,25 +101,56 @@ function price(value) {
 function ageLabel(item) {
   if (!item.stale) return "";
   const checked = item.fetched_at && new Date(item.fetched_at);
-  return " · старая цена" + (checked && !Number.isNaN(+checked) ? " (" + priceDate.format(checked) + ")" : "");
+  return (item.available === false ? " · нет в наличии, последняя цена" : " · последняя известная цена") + (checked && !Number.isNaN(+checked) ? " (" + priceDate.format(checked) + ")" : "");
+}
+
+function storeBadge(source) {
+  const badge = element("span", storeName(source));
+  badge.className = "store-badge";
+  badge.dataset.store = source;
+  return badge;
 }
 
 function ingredientRow(item) {
-  const amount = item.amount === null
-    ? item.quantity || item.original_quantity
-    : (item.estimated ? "≈ " : "") + grams.format(item.amount) + " " + unitLabels[item.unit];
-  const caption = [item.name, amount].filter(Boolean).join(" · ");
-  if (item.included === false) return element("li", caption + " · вне расчёта");
-  const frying = item.usage === "frying_oil";
-  const row = element("li", caption + " · " + (frying ? "для фритюра" : price(item.cost)) + ageLabel(item));
+  const quantity = value => grams.format(value) + " " + unitLabels[item.unit];
+  const amount = item.amount == null ? item.quantity || item.original_quantity || ""
+    : (item.estimated ? "≈ " : "") + quantity(item.amount);
+  const row = element("li");
+  const heading = element("div");
+  heading.className = "ingredient-heading";
+  heading.append(element("strong", item.name), element("span", amount));
+  row.append(heading);
+  if (item.included === false) {
+    row.append(element("small", "Вне расчёта"));
+    return row;
+  }
+  const home = Number(item.home_amount || 0);
+  if (home) row.append(element("small", "Из дома · " + quantity(home)));
+  if (item.reason) {
+    const message = item.reason === "unsupported_measure" ? "Неизвестно количество для расчёта" : "Не нашли продукт с ценой в каталоге";
+    row.append(element("small", message + " · учтено 0 ₽"));
+    return row;
+  }
+  if (item.source && item.source !== "demo" && (!home || Number(item.needed_amount) > 0)) {
+    row.append(storeBadge(item.source), element("span", " " + item.product_name));
+  }
+  if (item.needed_amount != null && Number(item.needed_amount) > 0) {
+    const delta = item.incremental_purchase_cost ?? item.cost;
+    row.append(element("small", "Для рецепта из закупки · " + quantity(item.needed_amount)
+      + " · к оплате " + price(delta) + ageLabel(item)));
+  }
+  if (item.usage === "frying_oil") row.append(element("small", "Для фритюра"));
   if (item.offers?.length) {
-    const options = element("ul");
+    const alternatives = element("details");
+    alternatives.append(element("summary", "Цены магазинов без учёта запасов"));
     for (const offer of item.offers) {
-      const name = storeName(offer.source);
-      const totals = (frying ? "" : price(offer.cost) + " расход, ") + price(offer.purchase_cost) + " закупка";
-      options.append(element("li", name + " · " + offer.product_name + " · " + totals + ageLabel(offer)));
+      const option = element("div");
+      option.className = "store-offer";
+      option.append(storeBadge(offer.source), element("span", offer.product_name),
+        element("strong", price(offer.purchase_cost) + ageLabel(offer)));
+      alternatives.append(option);
     }
-    row.append(options);
+    row.append(alternatives);
   }
   if (item.nutrition) {
     const sources = { usda_fdc: "справочник USDA", openfoodfacts: "Open Food Facts по штрихкоду" };
@@ -143,9 +189,11 @@ function nutritionCaption(meal) {
 function setBusy(active) {
   pending = active;
   deck.setAttribute("aria-busy", String(active));
-  for (const button of document.querySelectorAll("main button, #settings-form input, #settings-form select")) {
-    button.disabled = active;
+  for (const button of document.querySelectorAll("main button, #stores input, #stores select, #settings-form input, #settings-form select, #pantry-form input, #pantry-form select")) {
+    button.disabled = active || locating;
   }
+  byId("locate").disabled = active || locating;
+  byId("accept").disabled = active || locating || Boolean(result?.recommendations[0]?.over_budget);
 }
 
 function showPhoto(meal, upcoming) {
@@ -199,13 +247,61 @@ function showPhoto(meal, upcoming) {
   });
 }
 
+function renderPantry(items) {
+  byId("pantry-empty").hidden = items.length > 0;
+  byId("pantry-list").replaceChildren(...items.map(item => {
+    const row = element("li");
+    const remove = element("button", "×");
+    remove.type = "button";
+    remove.className = "remove";
+    remove.setAttribute("aria-label", "Убрать из запасов " + item.name);
+    remove.onclick = () => updatePantry(items.filter(entry => entry !== item));
+    row.append(element("span", item.name + " · " + grams.format(item.amount) + " " + unitLabels[item.unit]), remove);
+    return row;
+  }));
+}
+
+async function updatePantry(pantry) {
+  if (pending || locating) return;
+  await load({ ...state, pantry, cursor: null, seen: [] }, "Домашние запасы обновлены.");
+  byId("pantry-status").textContent = state.pantry === pantry ? "Запасы сохранены." : "Не удалось сохранить. Попробуйте ещё раз.";
+}
+
+const pantryProduct = byId("pantry-product");
+pantryProduct.onchange = () => {
+  const saved = state.pantry.find(item => item.name === pantryProduct.value);
+  byId("pantry-unit").value = saved?.unit || pantryProduct.selectedOptions[0].dataset.unit || "g";
+  byId("pantry-amount").value = saved?.amount ?? "";
+};
+byId("pantry-form").onsubmit = event => {
+  event.preventDefault();
+  const item = { name: pantryProduct.value, unit: byId("pantry-unit").value, amount: byId("pantry-amount").valueAsNumber };
+  const others = state.pantry.filter(entry => entry.name !== item.name || entry.unit !== item.unit);
+  updatePantry([...others, item]);
+};
+async function loadPantryProducts() {
+  try {
+    const response = await fetch("/api/v1/pantry/ingredients");
+    if (!response.ok) throw new Error();
+    for (const { name, unit } of await response.json()) {
+      const option = element("option", name);
+      option.value = name;
+      option.dataset.unit = unit;
+      pantryProduct.append(option);
+    }
+  } catch {
+    byId("pantry-status").textContent = "Список продуктов не загрузился. Обновите страницу.";
+  }
+}
+
 function render(result, state) {
+  renderPantry(state.pantry);
   const meal = result.recommendations[0];
   const basket = result.accepted;
   const count = result.recommendations.length;
   const countLabel = { one: "блюдо", few: "блюда", many: "блюд", other: "блюд" };
   byId("count").textContent = count ? count + " " + countLabel[plurals.select(count)]
-    + (state.mode === "catalog" ? " на странице" : "") : "";
+    + (state.mode === "catalog" ? " в подборке" : "") : "";
   byId("next-recipes").hidden = !result.next_cursor;
   byId("remaining").textContent = price(result.remaining);
   byId("spent").textContent = result.spent === null ? "Цена выбранных блюд пока неизвестна"
@@ -215,6 +311,7 @@ function render(result, state) {
     : "Расход по рецептам " + price(result.used_cost);
   byId("progress").max = Number(result.budget);
   byId("progress").value = Math.min(Number(result.spent || 0), Number(result.budget));
+  byId("clear-cart").hidden = !currentSelection(state).accepted.length;
   byId("plan-empty").hidden = basket.length > 0;
   byId("source-note").textContent = state.mode === "demo"
     ? "В демонстрации используются примерные цены и КБЖУ."
@@ -229,6 +326,7 @@ function render(result, state) {
     const label = element("div", dish.name);
     label.append(element("span", state.mode === "catalog"
       ? price(dish.incremental_purchase_cost) + " закупка · " + (dish.used_cost == null ? "расход неизвестен" : price(dish.used_cost) + " расход")
+        + (dish.partial_price ? " · неполная сумма" : "")
         + (dish.stale ? " · есть старые цены" : "")
       : price(dish.price)));
     const remove = element("button", "×");
@@ -261,12 +359,15 @@ function render(result, state) {
   }
   showPhoto(meal, result.recommendations.slice(1));
   const live = meal.price_scope === "recipe";
+  byId("accept").disabled = pending || locating || Boolean(meal.over_budget);
+  byId("accept").lastChild.textContent = meal.over_budget ? " Сверх бюджета" : " В план";
   const mainPrice = live ? meal.incremental_purchase_cost : meal.price;
   byId("photo").setAttribute("aria-label", meal.name + ", " + price(mainPrice) + (live ? " закупка" : " за порцию"));
   byId("cost").textContent = price(mainPrice) + (live ? " · закупка" : " / порция");
   byId("meal-used").hidden = !live;
   byId("meal-used").textContent = live
     ? (meal.used_cost == null ? "Полный расход неизвестен" : "Расход " + price(meal.used_cost))
+      + (meal.partial_price ? " · часть ингредиентов учтена по 0 ₽" : "")
       + (meal.stale ? " · в расчёте есть старые цены" : "") : "";
   byId("dish-name").textContent = meal.name;
   byId("meta").textContent = live
@@ -309,8 +410,7 @@ async function load(next, announcement = "", preview = null) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         budget: next.budget, period: next.period, mode: next.mode,
-        ...priceScope(next.storeIds),
-        recipe_ids: next.mode === "catalog" && next.recipeId ? [next.recipeId] : null,
+        ...priceScope(next.storeIds), pantry: next.pantry,
         recipe_source: next.recipeSource, cursor: next.cursor,
         seen: next.seen,
         ...currentSelection(next)
@@ -318,6 +418,10 @@ async function load(next, announcement = "", preview = null) {
     });
     if (!response.ok) throw new Error("HTTP " + response.status);
     const updated = await response.json();
+    if (next.recipeId) {
+      const index = updated.recommendations.findIndex(meal => meal.id === next.recipeId);
+      if (index > 0) updated.recommendations.unshift(...updated.recommendations.splice(index, 1));
+    }
     state = next;
     result = updated;
     saveState();
@@ -332,45 +436,78 @@ async function load(next, announcement = "", preview = null) {
 }
 
 function decide(action, id = result?.recommendations[0]?.id) {
-  if (pending || !result || (!id && action !== "restore")) return;
+  if (pending || !result || (!id && !["restore", "clear"].includes(action))) return;
+  if (action === "accept" && result.recommendations[0]?.over_budget) return;
   const selection = currentSelection();
   if (action === "accept") selection.accepted.push(id);
   if (action === "skip") selection.skipped = [...selection.skipped, id].slice(-100);
   if (action === "remove") selection.accepted = selection.accepted.filter(key => key !== id);
+  if (action === "clear") selection.accepted = [];
   if (action === "restore") selection.skipped = [];
   const preview = action === "skip"
     ? { ...result, recommendations: result.recommendations.filter(meal => meal.id !== id) }
     : null;
   const messages = {
     accept: "Блюдо добавлено в план.", skip: "Блюдо пропущено.",
+    clear: "Корзина очищена.",
     remove: "Блюдо убрано из плана.", restore: "Пропущенные блюда возвращены."
   };
-  return load({
+  const restart = action === "restore" || action === "clear";
+  const next = {
     ...state,
-    seen: action === "restore" ? [] : state.seen,
-    cursor: action === "restore" ? null : (
+    recipeId: null,
+    seen: restart ? [] : state.seen,
+    cursor: restart ? null : (
       ["accept", "skip"].includes(action) && result.recommendations.length === 1 && result.next_cursor
         ? result.next_cursor : state.cursor
     ),
     selections: { ...state.selections, [selectionKey(state)]: selection }
-  }, messages[action], preview);
+  };
+  if (preview && !result.next_cursor) {
+    state = next;
+    result = preview;
+    saveState();
+    render(result, state);
+    byId("announcement").textContent = messages[action];
+    return;
+  }
+  return load(next, messages[action], preview);
 }
 
 byId("budget").value = state.budget;
 form.elements.period.value = state.period;
 byId("mode").value = state.mode;
-function showStore() {
-  byId("store-scope").hidden = byId("mode").value !== "catalog" || !byId("store-scope").childElementCount;
+function navigate() {
+  const section = { "#pantry": "pantry", "#pantry-heading": "pantry", "#stores": "stores" }[location.hash] || "plan";
+  for (const view of document.querySelectorAll("[data-view]")) view.hidden = view.id !== section;
+  for (const link of document.querySelectorAll(".views a")) {
+    if (link.hash === "#" + section) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
 }
-showStore();
-byId("mode").addEventListener("change", showStore);
+window.addEventListener("hashchange", navigate);
+navigate();
+
+async function saveStores() {
+  const next = { ...state, storeIds: readStoreIds(), storeLabels: readStoreLabels(), seen: [], cursor: null };
+  await load(next);
+  byId("branch-status").textContent = state === next ? "Филиалы сохранены." : "Не удалось сохранить филиалы.";
+}
+byId("save-stores").addEventListener("click", saveStores);
+
+function applySettings() {
+  return load({
+    ...state, budget: byId("budget").valueAsNumber, period: form.elements.period.value,
+    mode: byId("mode").value, storeIds: readStoreIds(), storeLabels: readStoreLabels(),
+    recipeId: null, cursor: null, seen: []
+  });
+}
 form.addEventListener("submit", event => {
   event.preventDefault();
-  load({
-    ...state, budget: byId("budget").valueAsNumber, period: form.elements.period.value,
-    mode: byId("mode").value, storeIds: readStoreIds(), recipeId: null, cursor: null, seen: []
-  });
+  applySettings();
 });
+
+byId("clear-cart").addEventListener("click", () => decide("clear"));
 byId("accept").addEventListener("click", () => decide("accept"));
 byId("skip").addEventListener("click", () => decide("skip"));
 byId("restore").addEventListener("click", () => decide("restore"));
@@ -386,13 +523,13 @@ document.addEventListener("recipe-picked", event => {
   const { id: recipeId, source: recipeSource } = event.detail;
   const next = {
     ...state, mode: "catalog", recipeId, recipeSource, cursor: null, seen: [],
-    storeIds: readStoreIds()
+    storeIds: readStoreIds(), storeLabels: readStoreLabels()
   };
   const selection = currentSelection(next);
   selection.skipped = selection.skipped.filter(key => key !== recipeId);
   next.selections = { ...state.selections, [selectionKey(next)]: selection };
   byId("mode").value = "catalog";
-  showStore();
+  location.hash = "plan";
   byId("library").close();
   load(next);
 });
@@ -431,7 +568,7 @@ photo.addEventListener("pointerup", event => {
   if (Math.abs(distance) >= 60 && Math.abs(distance) > vertical * 1.35) decide(distance > 0 ? "accept" : "skip");
 });
 document.addEventListener("keydown", event => {
-  if (event.defaultPrevented || event.repeat || event.altKey || event.ctrlKey || event.metaKey ||
+  if (byId("plan").hidden || byId("library").open || event.defaultPrevented || event.repeat || event.altKey || event.ctrlKey || event.metaKey ||
       event.target.closest("input, select, button, a, summary") || !result?.recommendations.length) return;
   if (event.key === "ArrowLeft") decide("skip");
   if (event.key === "ArrowRight") decide("accept");
@@ -443,24 +580,32 @@ async function start() {
     const { items } = await response.json();
     retailers = new Map(items.map(item => [item.id, item]));
     const scoped = items.filter(item => item.pricing_enabled && item.requires_store);
-    byId("store-scope").replaceChildren(...scoped.map(item => {
+    byId("retailer-fields").replaceChildren(...scoped.map(item => {
       const field = element("div");
+      field.className = "store-field";
       const label = element("label", item.name + " · ID магазина");
+      const select = element("select");
+      select.id = "nearby-" + item.id;
+      select.hidden = true;
       const input = element("input");
       input.id = "store-" + item.id;
       input.dataset.retailer = item.id;
       input.maxLength = 40;
+      input.setAttribute("aria-label", item.name + " · ID магазина");
       input.value = (state.storeIds === null ? item.default_store_id : state.storeIds[item.id]) || "";
       label.htmlFor = input.id;
-      field.append(label, input);
-      if (item.default_store_label) field.append(element("small", item.default_store_label));
+      const stored = state.storeLabels?.[item.id];
+      const hint = element("small", stored?.id === input.value ? stored.address
+        : input.value === item.default_store_id ? item.default_store_label || "" : "");
+      field.append(label, select, input, hint);
       return field;
     }));
-    showStore();
+    byId("save-stores").hidden = !scoped.length;
   } catch (_) {
     // Existing store selections can still be sent when metadata is temporarily unavailable.
   }
   load({ ...state, storeIds: readStoreIds() });
 }
 
+loadPantryProducts();
 start();

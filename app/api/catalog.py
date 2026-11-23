@@ -1,3 +1,5 @@
+import asyncio
+import httpx
 from secrets import compare_digest
 from typing import Annotated
 from uuid import UUID
@@ -13,7 +15,7 @@ from app.db.catalog import (
 )
 from app.db.models import MatchCandidate, Offer, PriceHistory, Product, RetailerProduct, Store, SyncJob
 from app.schemas.catalog import Channel, Context
-from app.schemas.planning import RetailersResponse
+from app.schemas.planning import NearbyRequest, NearbyResponse, RetailersResponse
 from app.workers.sync import run_target
 
 router = APIRouter(prefix="/api/v1")
@@ -54,7 +56,8 @@ async def context_for(catalog, retailer, city, store_id, channel):
         if record and city and record.city and city.casefold() != record.city.casefold():
             raise HTTPException(422, "Магазин принадлежит другому городу")
         city = record.city if record else None
-    return Context(city=city, store_id=store_id, channel=channel or "pickup")
+    effective_channel = provider.price_channel(channel or "pickup") if provider else (channel or "pickup")
+    return Context(city=city, store_id=store_id, channel=effective_channel)
 
 
 @router.get("/products/search", tags=["Товары"])
@@ -69,9 +72,10 @@ async def search(
         raise HTTPException(422, "Введите название товара")
     providers = select_providers(catalog, retailer)
     scoped = [provider.id for provider in providers if provider.requires_store]
-    context = await context_for(catalog, scoped[0] if len(scoped) == 1 else "", city, store_id, channel)
+    scoped_retailer = scoped[0] if len(scoped) == 1 else "lenta" if "lenta" in scoped else ""
+    context = await context_for(catalog, scoped_retailer, city, store_id, channel)
     if live:
-        imported, statuses = await catalog.search(q.strip(), context, providers)
+        imported, statuses = await catalog.search(q.strip(), context, providers, scoped_retailer=scoped_retailer)
     else:
         imported, statuses = set(), {}
     statement = search_query(q, imported, retailer, city, store_id, channel, has_nutrition)
@@ -245,6 +249,34 @@ async def lenta_nearest(
     )]}
 
 
+@router.post("/stores/nearby", tags=["Источники"], response_model=NearbyResponse, response_model_exclude_unset=True)
+async def nearby_stores(request: Request, body: NearbyRequest):
+    catalog = get_catalog(request)
+    providers = [provider for provider in catalog.providers.values()
+                 if provider.is_store and not provider.blocked and "nearby" in provider.capabilities]
+    latitude, longitude = round(body.latitude, 3), round(body.longitude, 3)
+    outcomes = await asyncio.gather(*(
+        catalog.request(provider, "nearby", provider.nearby_stores(latitude, longitude))
+        for provider in providers
+    ))
+    batches = []
+    retailers = []
+    for provider, (rows, status) in zip(providers, outcomes):
+        nearest = sorted(rows or [], key=lambda pair: (pair[1], pair[0].external_id))[:body.limit]
+        if nearest:
+            batches.append((provider.id, [store for store, _ in nearest]))
+        retailers.append({
+            "retailer": provider.id, "name": provider.name, "status": status,
+            "items": [{**store.model_dump(), "distance_m": distance} for store, distance in nearest],
+        })
+    if batches:
+        async with catalog.sessions.begin() as db:
+            await lock_import(db)
+            for retailer, stores in batches:
+                await save_stores(db, retailer, stores)
+    return {"retailers": retailers}
+
+
 def require_admin(request, token):
     actual = get_catalog(request).settings.admin_token.get_secret_value()
     if not actual or not token or not compare_digest(actual.encode(), token.encode()):
@@ -291,3 +323,10 @@ async def confirm(
         if status != "confirmed":
             raise HTTPException(404 if status == "missing" else 409, status)
     return {"state": status, "product_id": candidate_id}
+
+@router.post("/stores/place", summary="Страна и населённый пункт по координатам")
+async def place_name(request: Request, body: NearbyRequest):
+    try:
+        return await request.app.state.places.lookup(body.latitude, body.longitude)
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(503, "Сервис названий мест временно недоступен") from exc

@@ -37,6 +37,7 @@ async def make_registry(stack: AsyncExitStack, settings):
             await client("https://search.openfoodfacts.org", off_agent),
             blocked("openfoodfacts"),
         ),
-        MagnitProvider(), PyaterochkaProvider(), DixyProvider(), PerekrestokProvider(), SamokatProvider(), EdadealProvider(),
+        MagnitProvider(await client("https://magnit.ru"), blocked("magnit")),
+        PyaterochkaProvider(), DixyProvider(), PerekrestokProvider(), SamokatProvider(), EdadealProvider(),
     ]
     return {provider.id: provider for provider in providers}
