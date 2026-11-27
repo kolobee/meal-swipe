@@ -7,7 +7,8 @@ from app.core.normalize import name_key
 from app.providers.base import ProviderError
 from app.recipe_sources.base import RecommendationCursor
 from app.recipe_sources.stored import StoredRecipes
-from app.schemas.catalog import Context
+from app.schemas.catalog import Context, NutritionValues
+from app.services.ingredient_ai import AnalysisLine, catalog_references, grocery_rule, is_plantain
 from app.services.ingredients import PANTRY, RULES, WATER, IngredientRule, parse_measure
 from app.services.purchasing import allocate, pantry_stock, rubles
 from app.services.recipe_nutrition import load_nutrition_for_choices, nutrition_for_item, summarize_nutrition
@@ -29,29 +30,54 @@ class RecipeLine:
     included: bool
     estimated: bool
     frying_oil: bool
+    profile: AnalysisLine | None = None
 
 
-def prepare(recipe):
+def prepare(recipe, profiles=()):
     lines = []
     deep_fried = bool(DEEP_FRY.search(recipe.get("instructions") or ""))
-    for row in recipe["ingredients"]:
+    for index, row in enumerate(recipe["ingredients"]):
+        profile = profiles[index] if len(profiles) == len(recipe["ingredients"]) else None
         name, quantity = row["name"], row["quantity"]
         key = name_key(name)
         measure = (quantity or "").lower()
         plain_name = FOR_FRYING.split(key, maxsplit=1)[0].strip()
-        rule = RULES.get(plain_name)
+        if profile and is_plantain(recipe, name):
+            profile = profile.model_copy(update={"query": "плантан", "searchable": True,
+                "note": "В инструкции указан плантан — кулинарный банан."})
+        rule = RULES.get(plain_name) or (grocery_rule(profile) if profile else None)
+        if key in {"shredded meat", "ground meat", "minced meat"} and not re.search(
+            r"\b(beef|pork|chicken|lamb|turkey)\b", recipe.get("instructions") or "", re.I
+        ):
+            rule = None
         included = key not in WATER and measure not in ("to serve", "to garnish", "garnish")
         plain_measure = FOR_FRYING.split(measure, maxsplit=1)[0].strip(" ,(")
         parsed = parse_measure(plain_measure, rule) if included and rule else None
         if key in PANTRY and not parsed and not re.search(r"\d\s*[a-z]", measure):
             included = False
+        trace_seasoning = key in PANTRY or re.fullmatch(r"(?:ground |black |white )?(?:pepper|spices?|seasoning)", key)
+        if profile and profile.role == "minor" and trace_seasoning:
+            if (parsed and parsed[0] <= 2) or (not parsed and not re.search(r"\d", measure)):
+                included = False
+        if profile and included and not parsed:
+            # Prefer explicit quantities even when the item is too vague for an SKU match.
+            measure_rule = rule or IngredientRule(profile.query, (profile.query,), liquid=profile.unit == "ml")
+            parsed = parse_measure(plain_measure, measure_rule)
+            ambiguous_sauce = "sauce" in key and re.fullmatch(r"\s*\d+\s*", measure)
+            bare_count = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*", measure)
+            copied_count = bare_count and profile.amount and Decimal(str(profile.amount)) <= Decimal(bare_count[1])
+            if (not parsed and not ambiguous_sauce and not copied_count and profile.amount
+                    and re.search(r"[0-9¼½¾⅓⅔]", measure)):
+                parsed = (Decimal(str(profile.amount)), profile.unit, True)
         part = EGG_PARTS.get(key)
-        ingredient = Ingredient(name=rule.query, amount=parsed[0], unit=parsed[1], part=part) if parsed else None
+        ingredient = Ingredient(name=rule.query if rule else name, amount=parsed[0], unit=parsed[1], part=part) if parsed else None
         is_oil = any(part in plain_name.split() for part in ("oil", "масло")) and bool(rule and rule.liquid)
         frying_oil = row.get("usage") == "frying_oil" or bool(is_oil and (
             FOR_FRYING.search(f"{key} {measure}") or (deep_fried and parsed and parsed[0] >= 200)
         ))
-        lines.append(RecipeLine(name, quantity, rule, ingredient, included, bool(parsed and parsed[2]), frying_oil))
+        if profile and profile.role == "frying_oil" and re.search(r"oil|масло|жир", key + " " + profile.query):
+            frying_oil = True
+        lines.append(RecipeLine(name, quantity, rule, ingredient, included, bool(parsed and parsed[2]), frying_oil, profile))
     return lines
 
 
@@ -78,7 +104,7 @@ async def search_stores(catalog, lines, request):
 
     requirements = {}
     for line in lines:
-        if line.amount:
+        if line.included and line.amount and line.rule:
             requirements.setdefault(line.rule.query, []).append(line)
     terms = list(requirements)
     search = [(key, term) for key in eligible for term in terms]
@@ -139,7 +165,7 @@ def options_for(line, offers):
     return choices
 
 
-def recipe_rows(lines, offers):
+def recipe_rows(lines, offers, references=None):
     rows = []
     for line in lines:
         amount = line.amount
@@ -150,13 +176,34 @@ def recipe_rows(lines, offers):
             "estimated": line.estimated, "included": line.included, "cost": None, "nutrition": None,
             "usage": "frying_oil" if line.frying_oil else "ingredient",
         }
-        row["offers"] = options_for(line, offers)
+        row["offers"] = options_for(line, offers) if line.included else []
         if line.included and not row["offers"]:
             row["reason"] = (
                 "unmapped_ingredient" if line.rule is None
                 else "unsupported_measure" if amount is None
                 else "no_priced_offer"
             )
+        if profile := line.profile:
+            row.update(analysis_note=profile.note, search_name=line.rule.query if line.rule else None)
+            if not line.rule:
+                row["name"] = "мясо" if name_key(line.name) in {"shredded meat", "ground meat", "minced meat"} else profile.query
+            row["reference_unit"] = profile.unit
+            row["model_rub_per_100"] = profile.rub_per_100
+            if amount and line.included:
+                basis_amount = amount.amount if amount.unit == profile.unit else (
+                    Decimal(str(profile.amount)) if amount.unit == "pc" and profile.amount else None)
+                if basis_amount:
+                    ref = (references or {}).get((row["name"], profile.unit), {})
+                    rate = ref.get("rate") or (Decimal(str(profile.rub_per_100)) if profile.rub_per_100 else None)
+                    if rate and not row["offers"]:
+                        row.update(estimate_per_unit=rate * basis_amount / (100 * amount.amount), estimate_per_100=rubles(rate),
+                                   estimate_source="catalog_average" if ref.get("rate") else "local_model",
+                                   estimate_samples=ref.get("price_samples", 0))
+                        row.pop("reason", None)
+                    if not line.frying_oil:
+                        values = ref.get("nutrition") or profile.reference()
+                        row["_fallback_nutrition"] = {k: v * basis_amount / 100 for k, v in values.items()}
+                        row["_fallback_measure"] = (basis_amount, profile.unit, "catalog_average" if ref.get("nutrition") else "local_model")
         rows.append(row)
     return rows
 
@@ -188,13 +235,27 @@ def recipe_quote(recipe, rows, eligible, chosen, profiles, pantry=None):
                 part=EGG_PARTS.get(name_key(row["original_name"])),
             )
             picked.update(nutrition_for_item(item, selected["_product"], retailer, profiles.get((retailer, sku), ())))
-        if home:
+        fallback = row.get("_fallback_nutrition")
+        if fallback:
+            existing = picked.get("nutrition")
+            values = existing.model_dump(exclude_none=True) if existing else {}
+            missing = {key: value for key, value in fallback.items() if key not in values}
+            if missing:
+                amount, unit, source = row["_fallback_measure"]
+                picked.update(nutrition=NutritionValues(**(values | missing)), nutrition_estimated=True,
+                              nutrition_sources=picked.get("nutrition_sources", {}) | dict.fromkeys(missing, source),
+                              nutrition_measures=picked.get("nutrition_measures", {}) | {source: {"amount": amount, "unit": unit}})
+        if home or (row["estimated"] and picked.get("nutrition")):
             picked["nutrition_estimated"] = True
         picked.update(home_amount=home, needed_amount=row["amount"] - home if row["amount"] is not None else None,
                       incremental_purchase_cost=rubles(delta))
         if home and home == row["amount"]:
             picked["reason"] = None
-        ingredients.append({**row, **picked, "offers": options})
+        public = {k: v for k, v in row.items() if not k.startswith("_") and k != "estimate_per_unit"}
+        if "estimate_per_unit" in row:
+            picked.update(cost=None if row["usage"] == "frying_oil" else rubles(row["estimate_per_unit"] * row["amount"]),
+                          price_estimated=bool(delta))
+        ingredients.append({**public, **picked, "offers": options})
     store_totals = {}
     store_purchase_totals = {}
     for retailer in eligible:
@@ -208,6 +269,7 @@ def recipe_quote(recipe, rows, eligible, chosen, profiles, pantry=None):
         "nutrition_notes": ["frying_oil_absorption_unknown"] if any(
             row["usage"] == "frying_oil" for row in ingredients
         ) else [],
+        "price_estimated": any(row.get("price_estimated") for row in ingredients),
         "partial_price": any(row.get("reason") for row in ingredients),
         "price_scope": "recipe", "store_totals": store_totals, "store_purchase_totals": store_purchase_totals,
         "purchase_cost": rubles(alone.purchase_cost), "incremental_purchase_cost": rubles(chosen.purchase_cost),
@@ -225,6 +287,7 @@ async def collect_recipes(catalog, source, ids, request, known=None):
 
     results = await asyncio.gather(*(lookup(recipe_id) for recipe_id in ids), return_exceptions=True)
     recipes, errors = {}, []
+    profiles = await catalog.analyzer.profiles(source.id, ids) if catalog.analyzer and ids else {}
     for recipe_id, result in zip(ids, results):
         if isinstance(result, ProviderError):
             errors.append({"recipe_id": recipe_id, "source": source.id, "status": result.status, "detail": str(result)})
@@ -233,14 +296,17 @@ async def collect_recipes(catalog, source, ids, request, known=None):
         elif result is None:
             errors.append({"recipe_id": recipe_id, "source": source.id, "status": "unavailable", "detail": "Рецепт не найден"})
         else:
-            recipes[recipe_id] = (result, prepare(result))
+            if catalog.analyzer:
+                result = {**result, "analysis_status": "ready" if recipe_id in profiles else "pending"}
+            recipes[recipe_id] = (result, prepare(result, profiles.get(recipe_id, ())))
     accepted = set(getattr(request, "accepted", ()))
     price_order = sorted(recipes, key=lambda key: key in accepted)
     all_lines = [line for key in price_order for line in recipes[key][1]]
     offers, stores, price_errors = await search_stores(catalog, all_lines, request)
     available = [retailer for retailer, status in stores.items() if status["status"] != "unavailable"]
+    references = await catalog_references(catalog.sessions, all_lines) if profiles else {}
     bundles = {
-        key: (recipe, recipe_rows(lines, offers))
+        key: (recipe, recipe_rows(lines, offers, references))
         for key, (recipe, lines) in recipes.items()
     }
     return bundles, available, errors + price_errors, stores

@@ -1,0 +1,6 @@
+services:
+  api:
+    environment:
+      INGREDIENT_AI_URL: http://host.docker.internal:18089
+      INGREDIENT_AI_MODEL: qwen3-14b-q4km
+      INGREDIENT_AI_MANAGE_LIFECYCLE: "true"

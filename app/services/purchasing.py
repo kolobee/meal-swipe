@@ -85,8 +85,13 @@ def allocate(rows, contents_used=None, retailer=None, pantry=None):
         if not choices:
             selections.append(None)
             if retailer is None:
-                line_costs[-1] = Decimal(0)
-            if amount == 0 or row.get("usage") == "frying_oil":
+                rate = row.get("estimate_per_unit")
+                delta = amount * rate if rate is not None else Decimal(0)
+                line_costs[-1] = delta
+                purchase += delta
+                if consumed is not None and rate is not None:
+                    consumed += row["amount"] * rate
+            if (amount == 0 and "estimate_per_unit" not in row) or row.get("usage") == "frying_oil":
                 consumed = None
             continue
         option, key, delta = min(choices, key=lambda choice: (

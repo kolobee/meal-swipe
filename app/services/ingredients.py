@@ -16,9 +16,12 @@ class IngredientRule:
     sold_by_piece: bool = False
     grams_per_cup: int | None = None
     grams_per_tablespoon: int | None = None
+    require_head: bool = False
 
     def matches(self, title):
         words = name_key(title).split()
+        if self.require_head and (not words or not words[0].startswith(self.prefixes)):
+            return False
         return all(any(word.startswith(prefix) for word in words) for prefix in self.prefixes) and not any(
             word.startswith(self.exclude) for word in words
         )
@@ -55,7 +58,7 @@ RULES = {
     "olive oil": IngredientRule("масло оливковое", ("масл", "оливков"), ("спрей", "подсолнеч"), liquid=True),
     "butter": BUTTER, "melted butter": BUTTER,
     "unsalted butter": BUTTER,
-    "banana": IngredientRule("банан", ("банан",), ("чипс", "суш", "пюре", "батон", "молок", "коктейл"), count_weight=120),
+    "banana": IngredientRule("банан", ("банан",), ("чипс", "суш", "пюре", "батон", "молок", "коктейл", "шоколад", "глазур", "вялен"), count_weight=120, require_head=True),
     "pecan nuts": IngredientRule("пекан", ("пекан",), ("шоколад", "торт", "смес", "карамел")),
     "rice": IngredientRule("рис", ("рис",), ("мук", "молок", "хлоп", "лапш", "чипс"), grams_per_cup=185),
     "sushi rice": IngredientRule("рис для суши", ("рис",), ("мук", "молок", "хлоп", "лапш", "чипс")),
@@ -66,6 +69,7 @@ RULES = {
     "salt": SALT, "sea salt": SALT,
     "onion": ONION, "onions": ONION,
     "garlic": GARLIC, "garlic clove": GARLIC,
+    "tomato": IngredientRule("томаты", ("томат",), ("паст", "соус", "сок", "суш", "кетчуп", "маринов", "салат", "резан"), count_weight=120, require_head=True),
     "vine tomatoes": IngredientRule("томаты на ветке", ("томат", "ветк"), ("суш", "паст", "соус"), count_weight=90),
     "baguette": IngredientRule("багет", ("багет",), ("сухар", "чипс", "сэндвич"), sold_by_piece=True),
     "parsley": IngredientRule("петрушка свежая", ("петруш",), ("суш", "семен")),
@@ -85,6 +89,9 @@ RULES = {
     "cornstarch": IngredientRule("крахмал кукурузный", ("крахмал", "кукуруз"), (), grams_per_tablespoon=8),
     "bicarbonate of soda": IngredientRule("сода пищевая", ("сод", "пищев"), ("кальцинир",), grams_per_tablespoon=14),
 }
+RULES["tomatoes"] = RULES["tomato"]
+RULES["помидор"] = RULES["помидоры"] = RULES["tomato"]
+RULES["бананы"] = RULES["banana"]
 RULES.update({name_key(rule.query): rule for rule in list(RULES.values())})
 WATER = {"water", "warm water", "cold water", "hot water", "boiling water", "вода", "кипяток"}
 PANTRY = {

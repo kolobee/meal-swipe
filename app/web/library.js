@@ -209,6 +209,8 @@
       }
       pricing.textContent = "Закупка " + currency.format(quote.purchase_cost)
         + (quote.used_cost == null ? " · полный расход неизвестен" : " · расход " + currency.format(quote.used_cost))
+        + (quote.analysis_status === "pending" ? " · ингредиенты в очереди на разбор ИИ" : "")
+        + (quote.price_estimated ? " · есть ориентировочные цены" : "")
         + (quote.partial_price ? " · часть ингредиентов учтена по 0 ₽" : "")
         + (quote.stale ? " · в расчёте есть старые цены." : ".") + nutrition;
       pricing.append(" ", button("Показать в подборке", () => {

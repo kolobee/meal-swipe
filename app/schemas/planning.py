@@ -84,6 +84,13 @@ class IngredientOffer(BaseModel):
 
 
 class RecipeIngredientInfo(IngredientOffer):
+    analysis_note: str | None = None
+    search_name: str | None = None
+    price_estimated: bool = False
+    estimate_source: Literal["local_model", "catalog_average"] | None = None
+    estimate_samples: int = 0
+    estimate_per_100: Decimal | None = None
+    reference_unit: Literal["g", "ml"] | None = None
     home_amount: Decimal = Decimal(0)
     needed_amount: Decimal | None = None
     incremental_purchase_cost: Decimal | None = None
@@ -100,6 +107,8 @@ class RecipeIngredientInfo(IngredientOffer):
 
 
 class RecipeCard(BaseModel):
+    analysis_status: Literal["pending", "ready"] | None = None
+    price_estimated: bool = False
     partial_price: bool = False
     over_budget: bool = False
     model_config = ConfigDict(extra="allow")

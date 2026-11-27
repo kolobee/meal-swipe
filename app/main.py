@@ -22,6 +22,7 @@ from app.providers.base import ProviderError
 from app.recipe_sources.stored import StoredRecipes
 from app.recipe_sources.registry import make_recipe_registry
 from app.services.catalog import Catalog
+from app.services.ingredient_ai import IngredientAnalyzer
 from app.services.translation import Translator
 from app.workers.sync import periodic_sync
 
@@ -53,10 +54,21 @@ def create_app(settings: Settings | None = None):
                     except ProviderError as exc:
                         logging.getLogger(__name__).warning("Initial recipe import failed: %s", exc)
             app.state.translator = Translator(settings.translation_model_dir)
+            analysis_task = None
+            if settings.ingredient_ai_url:
+                client = await stack.enter_async_context(httpx.AsyncClient(base_url=settings.ingredient_ai_url, timeout=180, trust_env=False))
+                analyzer = IngredientAnalyzer(sessions, client, settings.ingredient_ai_model,
+                                              manage_lifecycle=settings.ingredient_ai_manage_lifecycle)
+                app.state.catalog.analyzer = analyzer
+                analysis_task = asyncio.create_task(analyzer.run())
             sync_task = asyncio.create_task(periodic_sync(app.state.catalog)) if settings.sync_targets else None
             try:
                 yield
             finally:
+                if analysis_task:
+                    analysis_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await analysis_task
                 if sync_task:
                     sync_task.cancel()
                     with suppress(asyncio.CancelledError):

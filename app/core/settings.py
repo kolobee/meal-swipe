@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     disabled_providers: str = ""
     off_contact: str = ""
     mealdb_api_key: SecretStr = SecretStr("1")
+    ingredient_ai_url: str = ""
+    ingredient_ai_model: str = "qwen3-14b-q4km"
+    ingredient_ai_manage_lifecycle: bool = False
     translation_model_dir: str = "models"
     sync_targets: list[SyncTarget] = []
     price_refresh_minutes: int = Field(default=45, gt=0)

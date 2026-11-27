@@ -120,6 +120,7 @@ function ingredientRow(item) {
   heading.className = "ingredient-heading";
   heading.append(element("strong", item.name), element("span", amount));
   row.append(heading);
+  if (item.analysis_note) row.append(element("small", item.analysis_note));
   if (item.included === false) {
     row.append(element("small", "Вне расчёта"));
     return row;
@@ -129,15 +130,21 @@ function ingredientRow(item) {
   if (item.reason) {
     const message = item.reason === "unsupported_measure" ? "Неизвестно количество для расчёта" : "Не нашли продукт с ценой в каталоге";
     row.append(element("small", message + " · учтено 0 ₽"));
-    return row;
+    if (item.model_rub_per_100) row.append(element("small", "Ориентир модели · " + price(item.model_rub_per_100) + " за 100 " + unitLabels[item.reference_unit]));
   }
   if (item.source && item.source !== "demo" && (!home || Number(item.needed_amount) > 0)) {
     row.append(storeBadge(item.source), element("span", " " + item.product_name));
   }
-  if (item.needed_amount != null && Number(item.needed_amount) > 0) {
+  if (!item.reason && item.needed_amount != null && Number(item.needed_amount) > 0) {
     const delta = item.incremental_purchase_cost ?? item.cost;
-    row.append(element("small", "Для рецепта из закупки · " + quantity(item.needed_amount)
-      + " · к оплате " + price(delta) + ageLabel(item)));
+    if (item.price_estimated) {
+      const source = item.estimate_source === "catalog_average" ? "средняя по базе, товаров: " + item.estimate_samples : "оценка локальной модели";
+      row.append(element("small", "≈ " + price(delta) + " за " + quantity(item.needed_amount) + " · " + source
+        + " (" + price(item.estimate_per_100) + " за 100 " + unitLabels[item.reference_unit] + ") · фасовка неизвестна"));
+    } else {
+      row.append(element("small", "Для рецепта из закупки · " + quantity(item.needed_amount)
+        + " · к оплате " + price(delta) + ageLabel(item)));
+    }
   }
   if (item.usage === "frying_oil") row.append(element("small", "Для фритюра"));
   if (item.offers?.length) {
@@ -153,7 +160,7 @@ function ingredientRow(item) {
     row.append(alternatives);
   }
   if (item.nutrition) {
-    const sources = { usda_fdc: "справочник USDA", openfoodfacts: "Open Food Facts по штрихкоду" };
+    const sources = { usda_fdc: "справочник USDA", local_model: "оценка локальной модели", catalog_average: "среднее по этикеткам из базы", openfoodfacts: "Open Food Facts по штрихкоду" };
     const details = Object.entries(item.nutrition_measures || {}).map(([source, measure]) => {
       const label = sources[source] || "данные товара — " + storeName(source);
       return label + " · " + grams.format(measure.amount) + " " + unitLabels[measure.unit];
@@ -305,7 +312,7 @@ function render(result, state) {
   byId("next-recipes").hidden = !result.next_cursor;
   byId("remaining").textContent = price(result.remaining);
   byId("spent").textContent = result.spent === null ? "Цена выбранных блюд пока неизвестна"
-    : (state.mode === "catalog" ? "Закупка " : "") + price(result.spent) + " из " + price(result.budget);
+    : (state.mode === "catalog" ? "Закупка " : "") + (basket.some(dish => dish.price_estimated) ? "≈ " : "") + price(result.spent) + " из " + price(result.budget);
   byId("plan-used").hidden = state.mode !== "catalog";
   byId("plan-used").textContent = result.used_cost == null ? "Полный расход по рецептам неизвестен"
     : "Расход по рецептам " + price(result.used_cost);
@@ -326,6 +333,7 @@ function render(result, state) {
     const label = element("div", dish.name);
     label.append(element("span", state.mode === "catalog"
       ? price(dish.incremental_purchase_cost) + " закупка · " + (dish.used_cost == null ? "расход неизвестен" : price(dish.used_cost) + " расход")
+        + (dish.price_estimated ? " · есть ориентировочные цены" : "")
         + (dish.partial_price ? " · неполная сумма" : "")
         + (dish.stale ? " · есть старые цены" : "")
       : price(dish.price)));
@@ -363,10 +371,12 @@ function render(result, state) {
   byId("accept").lastChild.textContent = meal.over_budget ? " Сверх бюджета" : " В план";
   const mainPrice = live ? meal.incremental_purchase_cost : meal.price;
   byId("photo").setAttribute("aria-label", meal.name + ", " + price(mainPrice) + (live ? " закупка" : " за порцию"));
-  byId("cost").textContent = price(mainPrice) + (live ? " · закупка" : " / порция");
+  byId("cost").textContent = (meal.price_estimated ? "≈ " : "") + price(mainPrice) + (live ? " · закупка" : " / порция");
   byId("meal-used").hidden = !live;
   byId("meal-used").textContent = live
     ? (meal.used_cost == null ? "Полный расход неизвестен" : "Расход " + price(meal.used_cost))
+      + (meal.analysis_status === "pending" ? " · ингредиенты в очереди на разбор ИИ" : "")
+      + (meal.price_estimated ? " · есть ориентировочные цены" : "")
       + (meal.partial_price ? " · часть ингредиентов учтена по 0 ₽" : "")
       + (meal.stale ? " · в расчёте есть старые цены" : "") : "";
   byId("dish-name").textContent = meal.name;

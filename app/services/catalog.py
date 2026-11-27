@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 class Catalog:
     def __init__(self, providers, sessions, settings):
         self.providers = providers
+        self.analyzer = None
         self.sessions = sessions
         self.settings = settings
 
