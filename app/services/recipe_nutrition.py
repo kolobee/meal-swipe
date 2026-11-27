@@ -166,12 +166,14 @@ def is_complete(profile):
     return profile is not None and all(getattr(profile, field) is not None for field in FIELDS)
 
 
-async def load_nutrition_for_choices(catalog, choices):
+async def load_nutrition_for_choices(catalog, choices, *, saved_only=False):
     pending = {
         (option["source"], option["sku"]): option
         for option in choices if option and not is_complete(option["_product"].nutrition)
     }
     profiles = await catalog.saved_product_nutrition(list(pending))
+    if saved_only:
+        return profiles
     need_api = [(key, option) for key, option in pending.items() if not any(
         is_complete(profile) for _, profile in profiles.get(key, ())
     )]

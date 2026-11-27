@@ -255,3 +255,54 @@ header { background: var(--white); }
 .views a[href="#pantry"] { background: #fff1db; border-color: #e3d2b9; }
 .views a[href="#stores"] { background: #efedfb; border-color: #d5d1e7; }
 .views a[aria-current="page"] { background: #243a34; border-color: #243a34; color: white; }
+
+.views { grid-template-columns: repeat(5,minmax(0,1fr)); }
+#cart { --wash: #f6dfce; --ring: #db9f77; }
+#account { --wash: #e0ecf0; --ring: #94b8c2; }
+#cart-host, .account-panel { max-width: 40rem; margin-bottom: 2rem; }
+.account-panel { padding: clamp(18px, 3vw, 32px); }
+.account-panel form, #account-profile, .account-panel label { display: grid; gap: .6rem; }
+.account-panel form, #account-profile { gap: 1rem; }
+.account-panel input { font: inherit; padding: 12px; width: 100%; border: 1px solid var(--border); border-radius: 10px; }
+.account-tabs { display: flex; gap: 6px; border-radius: 13px; background: #eff1ed; padding: 4px; }
+.account-tabs button { flex: 1; border-radius: 10px; background: transparent; color: #28483e; min-height: 44px; }
+.account-tabs [aria-pressed="true"] { background: #28483e; color: white; }
+#account-profile a { color: #235940; font-weight: 650; }
+#account-message:empty, #detail-status:empty, #budget-toggle { display: none; }
+
+@media (max-width: 680px) {
+  body { padding-bottom: calc(82px + env(safe-area-inset-bottom)); }
+  header .docs { display: none; }
+  .header-row { min-height: 55px; }
+  .views { position: fixed; z-index: 15; inset: auto 0 0; margin: 0; gap: 0; background: #fffcf6;
+    border-top: 1px solid #d9dfd5; border-radius: 0; padding: 5px 4px calc(5px + env(safe-area-inset-bottom)); }
+  .views a, .views a[href], .views a[aria-current="page"] { display: grid; gap: 4px; align-content: center; min-height: 51px;
+    border: 0; font-size: clamp(.64rem, 2.8vw, .78rem); padding: 4px 1px; background: transparent; color: #55655a; }
+  .views a[aria-current="page"] { color: #174e35; background: #e2efdc; }
+  .views a::before { content: ""; display: block; width: 18px; height: 16px; box-sizing: border-box;
+    border: 2px solid currentColor; border-radius: 4px; }
+  .views a[href="#plan"]::before { transform: rotate(-8deg); box-shadow: 3px 2px #fffcf6, 4px 3px currentColor; }
+  .views a[href="#cart"]::before { height: 14px; border-top: 0; border-radius: 2px 2px 6px 6px; transform: perspective(22px) rotateX(-13deg); }
+  .views a[href="#pantry"]::before { width: 13px; border-top-width: 4px; border-radius: 4px 4px 5px 5px; }
+  .views a[href="#stores"]::before { border-style: solid; border-top-width: 5px; border-radius: 4px 4px 1px 1px; }
+  .views a[href="#account"]::before { width: 18px; height: 16px; border-width: 0 0 5px; border-radius: 45%; background: radial-gradient(circle at 50% 4px, currentColor 3.5px, transparent 4px); }
+  [data-view] .intro { margin: 13px 0; padding: 18px; border-radius: 17px; }
+  .intro h1 { font-size: 2rem; }
+  #plan .intro { background: none; padding: 0; margin: 16px 0 10px; }
+  #plan .intro p, #plan .intro::after { display: none; }
+  .layout { display: flex; flex-direction: column; gap: 12px; padding-bottom: 10px; }
+  .layout > * { width: 100%; }
+  .layout .settings { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px; padding: 9px 13px; border-radius: 15px; }
+  .settings h2 { margin: 0; font-size: .93rem; }
+  #budget-toggle { display: block; min-height: 44px; padding: 6px 10px; border-radius: 9px; background: #f6e5cf; color: #593e28; }
+  .settings:not(.expanded) :is(form,.footnote) { display:none; }
+  .settings form, .settings .footnote { grid-column: 1 / -1; }
+  .deck-heading { margin-bottom: 8px; }
+  .photo { aspect-ratio: 1.65; }
+  .actions button, .library button, #cart button, #account button { min-height: 44px; }
+  dialog.library { width: 100%; max-width: 100%; max-height: 93dvh; margin: auto 0 0; border-radius: 20px 20px 0 0; padding-bottom: max(18px, env(safe-area-inset-bottom)); }
+  #budget-toggle { border: 1px solid #d3bda1; }
+  .deck:has(#actions:not([hidden])) { padding-bottom: 62px; }
+  #actions { position: fixed; z-index: 10; inset: auto 0 calc(62px + env(safe-area-inset-bottom));
+    margin: 0; padding: 6px 14px; background: #faf8f4f5; border-top: 1px solid #e3e7dc; }
+}

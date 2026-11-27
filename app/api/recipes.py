@@ -52,6 +52,8 @@ class StoreScope(BaseModel):
 
 
 class PlanRequest(StoreScope):
+    saved_prices: bool = False
+    compact: bool = False
     budget: Decimal = Field(gt=0, le=1000000, decimal_places=2)
     period: Literal["day", "week"] = "day"
     mode: Literal["demo", "catalog"] = "demo"
@@ -117,7 +119,11 @@ async def recommendations(request: Request, body: PlanRequest):
         result["source_name"] = source.name
         result["source_language"] = source.language
         for key in ("accepted", "recommendations"):
-            result[key] = await localize(request, source, result[key], detail=True)
+            cards = result[key]
+            if body.compact:
+                cards = [{k: v for k, v in card.items() if k not in ("instructions", "ingredients")}
+                         for card in cards]
+            result[key] = await localize(request, source, cards, detail=not body.compact)
         result["missing_prices"] = await localize(request, source,
             [{"name": name} for name in result["missing_prices"]]
         )

@@ -4,3 +4,8 @@ models/
 __pycache__/
 .pytest_cache/
 *.pyc
+android/.gradle/
+android/**/build/
+android/build/
+android/local.properties
+android/dist/

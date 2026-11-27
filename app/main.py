@@ -7,13 +7,14 @@ from pathlib import Path
 from hashlib import sha256
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.api.catalog import router as catalog_router
+from app.api.accounts import router as account_router
 from app.api.recipes import router as recipe_router
 from app.core.settings import Settings
 from app.db.catalog import seed_retailers
@@ -76,8 +77,16 @@ def create_app(settings: Settings | None = None):
 
     api = FastAPI(title="Meal Swipe", version="0.1.0", description="Каталог, предложения, КБЖУ, рецепты и бюджет питания.", lifespan=lifespan)
     api.include_router(catalog_router)
+    api.include_router(account_router)
     api.include_router(recipe_router)
     api.mount("/assets", StaticFiles(directory=web_dir), name="assets")
+
+    @api.get("/android/meal-swipe.apk", include_in_schema=False)
+    async def android_download():
+        apk = Path("/srv/downloads/meal-swipe.apk")
+        if not apk.is_file():
+            raise HTTPException(404, "Соберите Android-клиент командой gradlew :app:packageForPhone")
+        return FileResponse(apk, media_type="application/vnd.android.package-archive", filename=apk.name)
 
     @api.get("/health", tags=["Источники"])
     async def health():
@@ -89,7 +98,7 @@ def create_app(settings: Settings | None = None):
         return {"status": "ok", "database": "available"}
 
     page = (web_dir / "index.html").read_text("utf-8")
-    for asset in ("styles.css", "app.js", "location.js", "library.js"):
+    for asset in ("styles.css", "account.js", "app.js", "location.js", "library.js"):
         version = sha256((web_dir / asset).read_bytes()).hexdigest()[:12]
         page = page.replace(f"/assets/{asset}", f"/assets/{asset}?v={version}")
 

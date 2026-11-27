@@ -1,0 +1,22 @@
+plugins {
+    id 'com.android.application' version '8.13.0'
+}
+
+android {
+    namespace 'app.mealswipe.mobile'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'app.mealswipe.mobile'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1'
+    }
+}
+
+tasks.register('packageForPhone', Copy) {
+    dependsOn 'assembleDebug'
+    from layout.buildDirectory.file('outputs/apk/debug/app-debug.apk')
+    into rootProject.layout.projectDirectory.dir('dist')
+    rename { 'meal-swipe.apk' }
+}

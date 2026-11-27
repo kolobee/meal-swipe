@@ -2,11 +2,12 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f7f7ee">
   <meta name="description" content="Выбирайте блюда на день или неделю по бюджету.">
   <title>В меню · План питания</title>
   <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/account.js" defer></script>
   <script src="/assets/app.js" defer></script>
   <script src="/assets/location.js" defer></script>
   <script src="/assets/library.js" defer></script>
@@ -24,7 +25,7 @@
   </header>
   <main class="frame">
     <nav class="views" aria-label="Разделы приложения">
-      <a href="#plan">План питания</a><a href="#pantry">Запасы</a><a href="#stores">Магазины</a>
+      <a href="#plan">Подборка</a><a href="#cart">Корзина</a><a href="#pantry">Запасы</a><a href="#stores">Магазины</a><a href="#account">Профиль</a>
     </nav>
     <section id="plan" data-view>
     <section class="intro">
@@ -34,6 +35,7 @@
     <div class="layout">
       <section class="panel settings" aria-labelledby="settings-heading">
         <h2 id="settings-heading">Ваш бюджет</h2>
+        <button type="button" id="budget-toggle" aria-expanded="false" aria-controls="settings-form">Изменить бюджет</button>
         <form id="settings-form">
           <fieldset>
             <legend>Период</legend>
@@ -75,6 +77,7 @@
             <dl id="nutrition" class="nutrition"></dl>
             <details id="details">
               <summary>Состав и рецепт</summary>
+              <p id="detail-status" role="status"></p>
               <h4>Ингредиенты</h4>
               <ul class="ingredient-list" id="ingredients"></ul>
               <ul id="store-totals" class="store-totals" hidden></ul>
@@ -113,6 +116,31 @@
         <p class="footnote plan-note" id="plan-note">Считаем стоимость использованных ингредиентов на одну порцию.</p>
       </aside>
     </div>
+    </section>
+    <section id="cart" data-view hidden>
+      <div class="intro"><h1>Корзина</h1><p>Выбранные блюда и остаток бюджета.</p></div>
+      <div id="cart-host"></div>
+    </section>
+    <section id="account" data-view hidden>
+      <div class="intro"><h1>Личный кабинет</h1><p>Ваши блюда, бюджет и домашние запасы на всех устройствах.</p></div>
+      <section class="panel account-panel">
+        <form id="account-form">
+          <div class="account-tabs" aria-label="Действие">
+            <button type="button" id="login-tab" aria-pressed="true">Вход</button>
+            <button type="button" id="register-tab" aria-pressed="false">Регистрация</button>
+          </div>
+          <label>Логин<input id="account-login" required autocomplete="username" minlength="3" maxlength="40" pattern="[A-Za-zА-Яа-яЁё0-9._\-]{3,40}" title="От 3 до 40 букв, цифр, точек, дефисов или подчёркиваний"></label>
+          <label>Пароль<input type="password" id="account-password" required autocomplete="current-password" minlength="8" maxlength="128"></label>
+          <button class="primary" id="account-submit">Войти</button>
+        </form>
+        <div id="account-profile" hidden>
+          <h2 id="profile-login"></h2><p id="profile-summary"></p>
+          <a href="#cart">Моя корзина →</a>
+          <button class="secondary" type="button" id="logout">Выйти</button>
+        </div>
+        <p role="status" id="account-message"></p>
+        <a hidden id="android-connection" href="/android/connection">Изменить адрес сервера</a>
+      </section>
     </section>
     <section id="pantry" data-view hidden>
       <div class="intro"><h1>Уже есть дома</h1><p>Запасы учитываются при расчёте закупки для вашего плана.</p></div>

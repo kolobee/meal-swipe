@@ -108,6 +108,11 @@ async def search_stores(catalog, lines, request):
             requirements.setdefault(line.rule.query, []).append(line)
     terms = list(requirements)
     search = [(key, term) for key in eligible for term in terms]
+    if getattr(request, "saved_prices", False):
+        lookups = [(key, eligible[key][1], requirements[term][0].rule) for key, term in search]
+        saved = await catalog.saved_ingredient_products(lookups)
+        offers = {term: {key: ([], saved.get((key, term), [])) for key in eligible} for term in terms}
+        return offers, statuses, []
     results = await asyncio.gather(*(find(eligible[key][0], term, eligible[key][1]) for key, term in search))
     by_term = {}
     errors = []
@@ -380,7 +385,7 @@ async def live_plan(catalog, source, request):
     profiles = await load_nutrition_for_choices(catalog, [
         option for selection in (accepted, recommendations) for choice in selection.values() if choice
         for option in choice.selections if option
-    ])
+    ], saved_only=request.saved_prices)
 
     def describe(key, chosen):
         if chosen is None:

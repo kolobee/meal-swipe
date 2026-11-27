@@ -31,13 +31,15 @@ function recover() {
   return defaults;
 }
 
-let state = recover();
+let state = {...defaults};
 let result = null;
 let pending = false;
 let gesture = null;
 let upcomingPhotos = [];
 let retailers = new Map();
 let locating = false;
+let refreshTimer, refreshInFlight = false;
+const checkedPrices = new Map();
 
 const storeName = id => retailers.get(id)?.name || result?.stores?.[id]?.name || id;
 const translationLabels = {
@@ -84,14 +86,6 @@ function currentSelection(next = state) {
     accepted: Array.isArray(saved?.accepted) ? saved.accepted.slice(0, 20) : [],
     skipped: Array.isArray(saved?.skipped) ? saved.skipped.slice(-100) : []
   };
-}
-
-function saveState() {
-  try {
-    localStorage.setItem(storageKey, JSON.stringify(state));
-  } catch (_) {
-    // Keep the active session usable when browser storage is disabled.
-  }
 }
 
 function price(value) {
@@ -196,7 +190,7 @@ function nutritionCaption(meal) {
 function setBusy(active) {
   pending = active;
   deck.setAttribute("aria-busy", String(active));
-  for (const button of document.querySelectorAll("main button, #stores input, #stores select, #settings-form input, #settings-form select, #pantry-form input, #pantry-form select")) {
+  for (const button of document.querySelectorAll("main button:not(#account button), #stores input, #stores select, #settings-form input, #settings-form select, #pantry-form input, #pantry-form select")) {
     button.disabled = active || locating;
   }
   byId("locate").disabled = active || locating;
@@ -302,6 +296,9 @@ async function loadPantryProducts() {
 }
 
 function render(result, state) {
+  clearTimeout(refreshTimer);
+  account.summary(state);
+  byId("budget-toggle").textContent = price(state.budget) + (state.period === "day" ? " / день" : " / неделя") + " · Изменить";
   renderPantry(state.pantry);
   const meal = result.recommendations[0];
   const basket = result.accepted;
@@ -335,7 +332,7 @@ function render(result, state) {
       ? price(dish.incremental_purchase_cost) + " закупка · " + (dish.used_cost == null ? "расход неизвестен" : price(dish.used_cost) + " расход")
         + (dish.price_estimated ? " · есть ориентировочные цены" : "")
         + (dish.partial_price ? " · неполная сумма" : "")
-        + (dish.stale ? " · есть старые цены" : "")
+        + (dish.stale ? " · по сохранённым ценам" : "")
       : price(dish.price)));
     const remove = element("button", "×");
     remove.type = "button";
@@ -378,7 +375,7 @@ function render(result, state) {
       + (meal.analysis_status === "pending" ? " · ингредиенты в очереди на разбор ИИ" : "")
       + (meal.price_estimated ? " · есть ориентировочные цены" : "")
       + (meal.partial_price ? " · часть ингредиентов учтена по 0 ₽" : "")
-      + (meal.stale ? " · в расчёте есть старые цены" : "") : "";
+      + (meal.stale ? " · по последним известным ценам" : "") : "";
   byId("dish-name").textContent = meal.name;
   byId("meta").textContent = live
     ? [result.source_name, translationLabels[meal.translation_status]].filter(Boolean).join(" · ")
@@ -392,7 +389,53 @@ function render(result, state) {
     item.append(element("dt", labels[key]), element("dd", amount == null ? "—" : indicator + grams.format(amount)));
     return item;
   }));
-  byId("ingredients").replaceChildren(...meal.ingredients.map(ingredientRow));
+  byId("details").open = false;
+  byId("detail-status").textContent = "";
+  renderDetails(meal);
+  if (live) schedulePriceRefresh();
+}
+
+function schedulePriceRefresh() {
+  clearTimeout(refreshTimer);
+  const meal = result?.recommendations[0];
+  if (refreshInFlight || !meal || state.mode !== "catalog" || byId("plan").hidden || document.hidden) return;
+  const key = JSON.stringify([state.recipeSource, meal.id, state.storeIds]);
+  if ((checkedPrices.get(key) || 0) > Date.now()) return;
+  refreshTimer = setTimeout(async () => {
+    if (refreshInFlight || pending || result?.recommendations[0] !== meal || byId("plan").hidden || document.hidden) return;
+    refreshInFlight = true;
+    const snapshot = result;
+    try {
+      const scope = {method:"POST", headers:{"Content-Type":"application/json"}};
+      const url = "/api/v1/recipes/" + encodeURIComponent(meal.id) + "/compare?source=" + encodeURIComponent(state.recipeSource);
+      const updated = await fetch(url, {...scope, body:JSON.stringify(priceScope(state.storeIds))});
+      if (!updated.ok) throw new Error();
+      const quote = await updated.json();
+      checkedPrices.set(key, Date.now() + (quote.errors?.length ? 60_000 : 900_000));
+      if (pending || result !== snapshot || byId("plan").hidden || byId("details").open) return;
+      const response = await fetch("/api/v1/plans/recommendations", {...scope, body:JSON.stringify(planPayload(state))});
+      if (response.ok && !pending && result === snapshot && !byId("details").open) {
+        const refreshed = await response.json();
+        if (pending || result !== snapshot || byId("details").open) return;
+        if (state.recipeId) {
+          const index = refreshed.recommendations.findIndex(item => item.id === state.recipeId);
+          if (index > 0) refreshed.recommendations.unshift(...refreshed.recommendations.splice(index, 1));
+        }
+        result = refreshed;
+        render(result, state);
+      }
+    } catch {
+      checkedPrices.set(key, Date.now() + 60_000);
+    } finally {
+      refreshInFlight = false;
+      schedulePriceRefresh();
+    }
+  }, 1800);
+}
+document.addEventListener("visibilitychange", schedulePriceRefresh);
+
+function renderDetails(meal) {
+  byId("ingredients").replaceChildren(...(meal.ingredients || []).map(ingredientRow));
   const totals = Object.entries(meal.store_totals || {});
   byId("store-totals").hidden = totals.length === 0;
   byId("store-totals").replaceChildren(...totals.map(([retailer, total]) => element(
@@ -405,10 +448,33 @@ function render(result, state) {
   byId("original-steps").hidden = !original.length || meal.translation_status === "original";
   byId("original-steps").open = false;
   byId("original-instructions").replaceChildren(...original.map(step => element("li", step)));
-  byId("recipe-source").hidden = !live || !meal.url;
-  if (live && meal.url) byId("recipe-source").href = meal.url;
-  byId("details").open = false;
+  byId("recipe-source").hidden = !meal.url;
+  if (meal.url) byId("recipe-source").href = meal.url;
 }
+
+function planPayload(next) {
+  return {budget: next.budget, period: next.period, mode: next.mode, ...priceScope(next.storeIds),
+    pantry: next.pantry, recipe_source: next.recipeSource, cursor: next.cursor, seen: next.seen,
+    saved_prices: true, compact: true, ...currentSelection(next)};
+}
+
+byId("details").addEventListener("toggle", async () => {
+  const meal = result?.recommendations[0];
+  if (!byId("details").open || !meal || meal.ingredients || state.mode !== "catalog") return;
+  byId("detail-status").textContent = "Загружаем состав и шаги…";
+  try {
+    const response = await fetch("/api/v1/plans/recommendations", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({...planPayload(state), compact:false, recipe_ids:[meal.id]})});
+    if (!response.ok) throw new Error();
+    const full = (await response.json()).recommendations.find(item => item.id === meal.id);
+    if (result?.recommendations[0] !== meal) return;
+    Object.assign(meal, full);
+    renderDetails(meal);
+    byId("detail-status").textContent = "";
+  } catch {
+    if (result?.recommendations[0] === meal) byId("detail-status").textContent = "Не удалось загрузить рецепт. Закройте и откройте состав ещё раз.";
+  }
+});
 
 async function load(next, announcement = "", preview = null) {
   if (pending) return;
@@ -418,13 +484,7 @@ async function load(next, announcement = "", preview = null) {
   try {
     const response = await fetch("/api/v1/plans/recommendations", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        budget: next.budget, period: next.period, mode: next.mode,
-        ...priceScope(next.storeIds), pantry: next.pantry,
-        recipe_source: next.recipeSource, cursor: next.cursor,
-        seen: next.seen,
-        ...currentSelection(next)
-      })
+      body: JSON.stringify(planPayload(next))
     });
     if (!response.ok) throw new Error("HTTP " + response.status);
     const updated = await response.json();
@@ -432,20 +492,20 @@ async function load(next, announcement = "", preview = null) {
       const index = updated.recommendations.findIndex(meal => meal.id === next.recipeId);
       if (index > 0) updated.recommendations.unshift(...updated.recommendations.splice(index, 1));
     }
+    await account.save(next);
     state = next;
     result = updated;
-    saveState();
     render(result, state);
     byId("announcement").textContent = announcement;
-  } catch (_) {
+  } catch (err) {
     if (preview) render(result, state);
-    byId("network-note").textContent = "Не удалось загрузить подборку. Попробуйте ещё раз.";
+    byId("network-note").textContent = "Не удалось обновить план. " + err.message;
   } finally {
     setBusy(false);
   }
 }
 
-function decide(action, id = result?.recommendations[0]?.id) {
+async function decide(action, id = result?.recommendations[0]?.id) {
   if (pending || !result || (!id && !["restore", "clear"].includes(action))) return;
   if (action === "accept" && result.recommendations[0]?.over_budget) return;
   const selection = currentSelection();
@@ -474,9 +534,13 @@ function decide(action, id = result?.recommendations[0]?.id) {
     selections: { ...state.selections, [selectionKey(state)]: selection }
   };
   if (preview && !result.next_cursor) {
+    setBusy(true);
+    try { await account.save(next); } catch (err) {
+      byId("network-note").textContent = err.message;
+      return;
+    } finally { setBusy(false); }
     state = next;
     result = preview;
-    saveState();
     render(result, state);
     byId("announcement").textContent = messages[action];
     return;
@@ -487,15 +551,25 @@ function decide(action, id = result?.recommendations[0]?.id) {
 byId("budget").value = state.budget;
 form.elements.period.value = state.period;
 byId("mode").value = state.mode;
+const phoneLayout = matchMedia("(max-width: 680px)");
 function navigate() {
-  const section = { "#pantry": "pantry", "#pantry-heading": "pantry", "#stores": "stores" }[location.hash] || "plan";
+  const section = { "#pantry": "pantry", "#pantry-heading": "pantry", "#stores": "stores", "#cart":"cart", "#account":"account" }[location.hash] || "plan";
+  const basket = document.querySelector("aside.plan");
+  const parent = section === "cart" || phoneLayout.matches ? byId("cart-host") : document.querySelector(".layout");
+  if (basket.parentElement !== parent) parent.append(basket);
   for (const view of document.querySelectorAll("[data-view]")) view.hidden = view.id !== section;
   for (const link of document.querySelectorAll(".views a")) {
     if (link.hash === "#" + section) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
+  schedulePriceRefresh();
 }
 window.addEventListener("hashchange", navigate);
+phoneLayout.addEventListener("change", navigate);
+byId("budget-toggle").onclick = () => {
+  const open = document.querySelector(".settings").classList.toggle("expanded");
+  byId("budget-toggle").setAttribute("aria-expanded", String(open));
+};
 navigate();
 
 async function saveStores() {
@@ -584,6 +658,19 @@ document.addEventListener("keydown", event => {
   if (event.key === "ArrowRight") decide("accept");
 });
 async function start() {
+  setBusy(true);
+  try {
+    state = await account.open();
+    account.baseline(state);
+    byId("budget").value = state.budget;
+    form.elements.period.value = state.period;
+    byId("mode").value = state.mode;
+    account.summary(state);
+    renderPantry(state.pantry);
+  } catch {
+    byId("network-note").textContent = byId("account-message").textContent = "Не удалось загрузить данные. Обновите страницу.";
+    return;
+  }
   try {
     const response = await fetch("/api/v1/retailers", { signal: AbortSignal.timeout(5000) });
     if (!response.ok) throw new Error("HTTP " + response.status);
@@ -614,6 +701,7 @@ async function start() {
   } catch (_) {
     // Existing store selections can still be sent when metadata is temporarily unavailable.
   }
+  setBusy(false);
   load({ ...state, storeIds: readStoreIds() });
 }
 

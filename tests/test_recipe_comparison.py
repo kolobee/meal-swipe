@@ -60,6 +60,25 @@ class RecordingCatalog(Catalog):
         return {}
 
 
+async def test_saved_price_plan_uses_store_scoped_history_without_network():
+    events = []
+    source = RecipeSource(events, [("Flour", "100g")])
+    provider = StoreProvider("lenta", events, 100, requires_store=True)
+
+    class SavedCatalog(RecordingCatalog):
+        async def saved_ingredient_products(self, lookups):
+            (retailer, scope, rule), = lookups
+            assert scope.store_id == "525" and scope.channel == "pickup"
+            return {(retailer, rule.query): [ProductInput(external_id="flour", name="Мука пшеничная",
+                quantity=1000, unit="g", offers=[OfferInput(current=80, price_basis="pack", channel="pickup")])]}
+
+    catalog = SavedCatalog({"lenta": provider}, None, None)
+    plan = await live_plan(catalog, source, PlanRequest(mode="catalog", budget=500, saved_prices=True, recipe_ids=["1"]))
+    card, = plan["recommendations"]
+    assert card["purchase_cost"] == 80 and card["stale"]
+    assert events == [("recipe", "1")]
+
+
 @pytest.mark.parametrize("lenta_price", [80, None])
 async def test_recipe_is_loaded_then_ingredients_are_compared_across_stores(lenta_price):
     events = []

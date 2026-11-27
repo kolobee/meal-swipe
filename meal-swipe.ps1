@@ -10,7 +10,7 @@ $compose = @("compose", "-f", "compose.yaml", "-f", "compose.lan.yaml", "-f", "c
 
 function Test-DockerEngine {
     $ErrorActionPreference = "Continue"
-    docker info --format '{{.ServerVersion}}' *> $null
+    docker ps -q *> $null
     return ($LASTEXITCODE -eq 0)
 }
 
