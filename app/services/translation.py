@@ -4,6 +4,7 @@ import logging
 import re
 import textwrap
 from collections import OrderedDict
+from hashlib import sha256
 from pathlib import Path
 from threading import Lock
 
@@ -50,6 +51,12 @@ def recipe_steps(recipe):
 
 def has_steps(steps):
     return bool(steps and (len(steps) > 1 or name_key(steps[0]) != "make and enjoy"))
+
+
+def step_revision(original, reviewed):
+    # Bump the version when the pinned model or its translation rules change.
+    payload = json.dumps(["en-ru-v1", original, reviewed], ensure_ascii=False, separators=(",", ":"))
+    return sha256(payload.encode()).hexdigest()
 
 
 def localize_measure(value):
@@ -147,26 +154,44 @@ class Translator:
         translated, = await asyncio.to_thread(self.translate, [query], "ru_en")
         return translated
 
-    async def recipes(self, items, detail=False):
+    async def recipes(self, items, detail=False, store=None):
         names = [TITLES.get(name_key(recipe["name"])) for recipe in items]
         texts = [recipe["name"] for known, recipe in zip(names, items) if not known]
         originals = [recipe_steps(recipe) for recipe in items] if detail else [[] for _ in items]
         reviewed = [reviewed_instructions(recipe, steps) for recipe, steps in zip(items, originals)]
+        revisions = {recipe["id"]: step_revision(steps, manual)
+                     for recipe, steps, manual in zip(items, originals, reviewed)
+                     if store is not None and recipe.get("id") and has_steps(steps)}
+        stored = await store.translated_steps(revisions) if revisions else {}
         if detail:
-            for recipe, steps, translation in zip(items, originals, reviewed):
-                if translation is None and has_steps(steps):
-                    texts.extend(steps)
+            for recipe, steps, manual in zip(items, originals, reviewed):
+                if manual is None and has_steps(steps):
+                    known = stored.get(recipe.get("id"), {})
+                    texts.extend(step for i, step in enumerate(steps) if str(i) not in known)
                 texts.extend(row["name"] for row in recipe.get("ingredients", []) if name_key(row["name"]) not in INGREDIENTS)
-        translated = iter(await asyncio.to_thread(self.translate, texts, "en_ru"))
-        names = [known or next(translated) for known in names]
+        texts = list(dict.fromkeys(texts))
+        translated = dict(zip(texts, await asyncio.to_thread(self.translate, texts, "en_ru"))) if texts else {}
+        names = [known or translated[recipe["name"]] for known, recipe in zip(names, items)]
         output = []
+        updates = {}
         for name, recipe, original_steps, reviewed_steps in zip(names, items, originals, reviewed):
             result = {**recipe, "name": name, "original_name": recipe["name"]}
             if detail:
                 instructions = recipe.get("instructions") or []
-                steps = reviewed_steps
-                if steps is None:
-                    steps = [next(translated) for _ in original_steps] if has_steps(original_steps) else []
+                recipe_id = recipe.get("id")
+                known = stored.get(recipe_id, {})
+                if reviewed_steps is not None:
+                    steps = [known.get(str(i), step) for i, step in enumerate(reviewed_steps)]
+                else:
+                    steps = [known[str(i)] if str(i) in known else translated[step]
+                             for i, step in enumerate(original_steps)] if has_steps(original_steps) else []
+                if recipe_id in revisions:
+                    # A missing model or a failed translation can return the original English.
+                    # Save successful steps so only the missing ones need another attempt.
+                    additions = {str(i): step for i, step in enumerate(steps) if str(i) not in known
+                                 and (reviewed_steps is not None or step != original_steps[i])}
+                    if additions:
+                        updates[recipe_id] = {"id": recipe_id, "revision": revisions[recipe_id], "steps": additions}
                 result["instructions"] = steps if isinstance(instructions, list) else "\n".join(steps)
                 result["original_instructions"] = instructions
                 result["instruction_steps"] = steps
@@ -181,7 +206,7 @@ class Translator:
                     result["translation_status"] = "machine"
                 result["ingredients"] = [
                     {
-                        **row, "name": INGREDIENTS.get(name_key(row["name"])) or next(translated),
+                        **row, "name": INGREDIENTS.get(name_key(row["name"])) or translated[row["name"]],
                         "original_name": row.get("original_name", row["name"]),
                         **({"quantity": localize_measure(row.get("original_quantity") or row.get("quantity")),
                             "original_quantity": row.get("original_quantity") or row.get("quantity")}
@@ -190,4 +215,6 @@ class Translator:
                     for row in recipe.get("ingredients", [])
                 ]
             output.append(result)
+        if updates:
+            await store.save_translated_steps(list(updates.values()))
         return output

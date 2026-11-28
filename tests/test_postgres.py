@@ -1,23 +1,75 @@
 import asyncio
 import os
 from datetime import timedelta
+from hashlib import sha256
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.db.catalog import by_barcode, confirm_match, import_product, lock_import, offer_query
 from app.db.ingredient_prices import saved_ingredient_products
 from app.db.models import MatchCandidate, Offer, PriceHistory, Retailer, RetailerProduct
 from app.schemas.catalog import Context, NutritionInput, OfferInput, ProductInput, utcnow
+from app.api.recipes import localize
+from app.recipe_sources.stored import StoredRecipes
 from app.services.ingredients import IngredientRule
+from app.services.recipe_translations import REVIEWED_STEPS
+from app.services.translation import Translator
 
 database_url = os.getenv("TEST_DATABASE_URL")
 pytestmark = [
     pytest.mark.postgres,
     pytest.mark.skipif(not database_url, reason="Set TEST_DATABASE_URL for an isolated migrated PostgreSQL database"),
 ]
+
+
+async def test_recipe_steps_survive_restart_retry_missing_steps_and_follow_revisions(tmp_path, monkeypatch):
+    engine = create_async_engine(database_url)
+    sessions = async_sessionmaker(engine)
+    source = StoredRecipes(SimpleNamespace(id="fixture", name="Fixture", language="en"), sessions)
+    recipe_id = uuid4().hex
+    steps = ["Mix.", "Serve."]
+    recipe = {"id": recipe_id, "source": source.id, "name": "Pancakes", "instructions": "\r\n".join(steps)}
+    try:
+        async with sessions.begin() as db:
+            await db.execute(text("INSERT INTO recipes(source,external_id,data) VALUES ('fixture',:id,'{}')"),
+                             {"id": recipe_id})
+
+        async def cold_read(item, translations, expected_inputs):
+            calls = []
+            def translate(values, direction):
+                calls.extend(values)
+                return [translations.get(value, value) for value in values]
+
+            translator = Translator(tmp_path)
+            monkeypatch.setattr(translator, "translate", translate)
+            request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(translator=translator)))
+            result, = await localize(request, source, [item], detail=True)
+            assert calls == expected_inputs
+            return result
+
+        partial = await cold_read(recipe, {"Mix.": "Смешайте."}, steps)
+        assert partial["translation_status"] == "partial"
+        full = await cold_read(recipe, {"Serve.": "Подавайте."}, ["Serve."])
+        assert full["instruction_steps"] == ["Смешайте.", "Подавайте."]
+        # The plan sends a list of steps and includes current shopping data.
+        plan = await cold_read({**recipe, "instructions": steps, "price": 100}, {}, [])
+        assert plan["instructions"] == full["instruction_steps"] and plan["price"] == 100
+        assert plan["original_instruction_steps"] == steps and plan["translation_status"] == "machine"
+
+        changed = {**recipe, "instructions": "Bake."}
+        assert (await cold_read(changed, {}, ["Bake."]))["translation_status"] == "original"
+        assert (await cold_read(changed, {"Bake.": "Выпекайте."}, ["Bake."]))["instructions"] == "Выпекайте."
+        reviewed = ["Смешайте и подавайте."]
+        monkeypatch.setitem(REVIEWED_STEPS, (source.id, recipe_id),
+                            (sha256("Mix. Serve.".encode()).hexdigest(), reviewed))
+        manual = await cold_read(recipe, {}, [])
+        assert manual["translation_status"] == "reviewed" and manual["instruction_steps"] == reviewed
+    finally:
+        await engine.dispose()
 
 
 async def test_cross_retailer_identity_and_price_timeline():

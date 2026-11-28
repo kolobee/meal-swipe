@@ -95,7 +95,8 @@ def get_source(request: Request, source: str) -> RecipeSource:
 
 async def localize(request, source, items, *, detail=False):
     if source.language == "en":
-        return await request.app.state.translator.recipes(items, detail=detail)
+        return await request.app.state.translator.recipes(items, detail=detail,
+            store=source if isinstance(source, StoredRecipes) else None)
     if detail:
         return [{**item, "instruction_steps": recipe_steps(item), "translation_status": "original"} for item in items]
     return items

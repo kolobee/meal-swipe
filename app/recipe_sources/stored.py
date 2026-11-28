@@ -74,6 +74,25 @@ class StoredRecipes:
         items = await self.rows("SELECT data FROM recipes WHERE source=:source AND external_id=:id", id=recipe_id)
         return items[0] if items else None
 
+    async def translated_steps(self, revisions):
+        async with self.sessions() as db:
+            rows = await db.execute(text("""SELECT t.external_id, t.steps
+                FROM jsonb_each_text(CAST(:revisions AS jsonb)) AS wanted(id, revision)
+                JOIN recipe_step_translations t ON t.external_id=wanted.id AND t.revision=wanted.revision
+                WHERE t.source=:source"""), {"source": self.id, "revisions": json.dumps(revisions)})
+            return dict(rows.all())
+
+    async def save_translated_steps(self, updates):
+        async with self.sessions.begin() as db:
+            # Concurrent requests can translate different steps of a partially translated recipe.
+            await db.execute(text("""INSERT INTO recipe_step_translations AS saved(source, external_id, revision, steps)
+                SELECT r.source, r.external_id, u.revision, u.steps
+                FROM jsonb_to_recordset(CAST(:updates AS jsonb)) AS u(id text, revision text, steps jsonb)
+                JOIN recipes r ON r.source=:source AND r.external_id=u.id
+                ORDER BY r.external_id, u.revision
+                ON CONFLICT (source, external_id, revision) DO UPDATE SET steps=EXCLUDED.steps || saved.steps"""),
+                {"source": self.id, "updates": json.dumps(updates, ensure_ascii=False)})
+
     async def photo(self, filename):
         async with self.sessions() as db:
             row = (await db.execute(text("SELECT photo,media_type FROM recipes WHERE source=:source AND filename=:f AND photo IS NOT NULL LIMIT 1"),
